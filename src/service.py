@@ -17,7 +17,6 @@ from src.config import AppConfig
 from src.database import FaceDatabase, IdentityRecord
 from src.enrollment import EnrollmentResult, FaceEnroller
 from src.pipeline import FaceRecognitionPipeline
-from src.resource_monitor import ResourceCost, ResourceMonitor, combine_resource_costs
 
 
 @dataclass(slots=True)
@@ -33,9 +32,6 @@ class RecognitionResult:
     faces_detected: bool
     elapsed_seconds: float
     message: str
-    resource_cost: ResourceCost | None = None
-    capture_cost: ResourceCost | None = None
-    processing_cost: ResourceCost | None = None
 
 
 class FaceService:
@@ -144,13 +140,12 @@ class FaceService:
                     message="Authentication failed: No identities enrolled in the database.",
                 )
 
-            with ResourceMonitor() as cap_mon:
-                rec = record_camera_clip(
-                    config=self.config,
-                    duration_seconds=dur,
-                    camera_index=camera_index,
-                    capture_factory=capture_factory,
-                )
+            rec = record_camera_clip(
+                config=self.config,
+                duration_seconds=dur,
+                camera_index=camera_index,
+                capture_factory=capture_factory,
+            )
 
             if not rec.success or rec.video_path is None:
                 return RecognitionResult(
@@ -163,25 +158,13 @@ class FaceService:
                     faces_detected=False,
                     elapsed_seconds=time.perf_counter() - t0,
                     message=f"Authentication failed: {rec.message}",
-                    resource_cost=cap_mon.result,
-                    capture_cost=cap_mon.result,
-                    processing_cost=None,
                 )
 
             try:
-                with ResourceMonitor() as proc_mon:
-                    res = self._recognize_recorded_clip(rec.video_path, t0=t0)
+                res = self._recognize_recorded_clip(rec.video_path, t0=t0)
             finally:
                 rec.video_path.unlink(missing_ok=True)
 
-            res.capture_cost = cap_mon.result
-            res.processing_cost = proc_mon.result
-            if cap_mon.result is not None and proc_mon.result is not None:
-                res.resource_cost = combine_resource_costs(
-                    cap_mon.result, proc_mon.result
-                )
-            else:
-                res.resource_cost = proc_mon.result or cap_mon.result
             res.elapsed_seconds = time.perf_counter() - t0
             return res
 
@@ -213,7 +196,7 @@ class FaceService:
                 if not ok or frame is None:
                     break
                 frames_processed += 1
-                out = self.pipeline.process_frame(frame, draw_overlay=False)
+                out = self.pipeline.process_frame(frame)
                 if out.faces:
                     faces_detected = True
                 for face in out.faces:

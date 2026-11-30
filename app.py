@@ -7,20 +7,7 @@ import json
 from typing import Any
 
 from src.config import AppConfig
-from src.resource_monitor import ResourceCost
 from src.service import FaceService
-
-
-def _print_resource_cost(
-    total: ResourceCost | None,
-    capture: ResourceCost | None = None,
-    processing: ResourceCost | None = None,
-) -> None:
-    if capture is not None and processing is not None:
-        print(f"  {capture.format_summary('Camera Capture Cost')}")
-        print(f"  {processing.format_summary('Model/DB Processing Cost')}")
-    if total is not None:
-        print(f"  {total.format_summary('Total CPU/RAM Cost')}")
 
 
 def _result_to_json(payload: dict[str, Any]) -> str:
@@ -48,7 +35,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_cam = sub.add_parser(
         "enroll",
-        aliases=["enroll"],
+        aliases=["enroll-camera", "enroll-webcam"],
         help="Open camera, record video, close camera, and enroll identity",
     )
     p_cam.add_argument("--name", required=True, help="Person name")
@@ -137,23 +124,15 @@ def main(argv: list[str] | None = None) -> int:
                         "name": res.name,
                         "similarity": round(res.similarity, 4),
                         "max_similarity": round(res.max_similarity, 4),
-                        # "confirmed_frames": res.confirmed_frames,
-                        # "frames_processed": res.frames_processed,
-                        # "faces_detected": res.faces_detected,
-                        # "elapsed_seconds": round(res.elapsed_seconds, 3),
-                        # "message": res.message,
-                        # "resource_cost": res.resource_cost.to_dict() if res.resource_cost else None,
-                        # "capture_cost": res.capture_cost.to_dict() if res.capture_cost else None,
-                        "processing_cost": res.processing_cost.to_dict() if res.processing_cost else None,
+                        "message": res.message,
                     }
                 )
             )
         else:
             print(res.message)
-            _print_resource_cost(res.resource_cost, res.capture_cost, res.processing_cost)
         return 0 if res.success else 1
 
-    if args.command in ("enroll","enroll-camera", "enroll-webcam"):
+    if args.command in ("enroll", "enroll-camera", "enroll-webcam"):
         res = service.enroll_from_camera(
             name=args.name,
             duration_seconds=args.duration,
@@ -171,15 +150,11 @@ def main(argv: list[str] | None = None) -> int:
                         "frames_processed": res.frames_processed,
                         "elapsed_seconds": round(res.elapsed_seconds, 3),
                         "message": res.message,
-                        "resource_cost": res.resource_cost.to_dict() if res.resource_cost else None,
-                        "capture_cost": res.capture_cost.to_dict() if res.capture_cost else None,
-                        "processing_cost": res.processing_cost.to_dict() if res.processing_cost else None,
                     }
                 )
             )
         else:
             print(res.message)
-            _print_resource_cost(res.resource_cost, res.capture_cost, res.processing_cost)
         return 0 if res.success else 1
 
     if args.command == "enroll-video":
@@ -199,13 +174,11 @@ def main(argv: list[str] | None = None) -> int:
                         "frames_processed": res.frames_processed,
                         "elapsed_seconds": round(res.elapsed_seconds, 3),
                         "message": res.message,
-                        "resource_cost": res.resource_cost.to_dict() if res.resource_cost else None,
                     }
                 )
             )
         else:
             print(res.message)
-            _print_resource_cost(res.resource_cost)
         return 0 if res.success else 1
 
     return 1

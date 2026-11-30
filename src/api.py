@@ -1,4 +1,4 @@
-"""FastAPI application for headless CPU-only face enrollment and camera authentication."""
+"""FastAPI application for face enrollment and camera authentication."""
 
 from __future__ import annotations
 
@@ -41,9 +41,6 @@ def _serialize_enrollment(res: EnrollmentResult) -> dict:
         "frames_processed": res.frames_processed,
         "elapsed_seconds": round(res.elapsed_seconds, 3),
         "message": res.message,
-        "resource_cost": res.resource_cost.to_dict() if res.resource_cost else None,
-        "capture_cost": res.capture_cost.to_dict() if res.capture_cost else None,
-        "processing_cost": res.processing_cost.to_dict() if res.processing_cost else None,
     }
 
 
@@ -58,9 +55,6 @@ def _serialize_recognition(res: RecognitionResult) -> dict:
         "faces_detected": res.faces_detected,
         "elapsed_seconds": round(res.elapsed_seconds, 3),
         "message": res.message,
-        "resource_cost": res.resource_cost.to_dict() if res.resource_cost else None,
-        "capture_cost": res.capture_cost.to_dict() if res.capture_cost else None,
-        "processing_cost": res.processing_cost.to_dict() if res.processing_cost else None,
     }
 
 
