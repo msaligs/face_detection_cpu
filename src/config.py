@@ -54,7 +54,9 @@ class AppConfig:
     enroll_max_samples: int = 15
     enroll_min_samples: int = 3
     enroll_diversity_cos_threshold: float = 0.95
-    webcam_enroll_seconds: float = 8.0
+    webcam_enroll_seconds: float = 6.0
+    auth_record_seconds: float = 3.0
+    camera_record_fps: float = 20.0
     video_enroll_target_fps: float = 4.0
 
     # Tracking & scheduling parameters

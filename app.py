@@ -1,61 +1,115 @@
-"""Entrypoint for the local CPU-only face recognition desktop GUI and CLI tools."""
+"""CLI and FastAPI launcher for local CPU-only face recognition."""
 
 from __future__ import annotations
 
 import argparse
-import sys
+import json
+from typing import Any
 
 from src.config import AppConfig
-from src.database import FaceDatabase
-from src.detector import YuNetDetector
-from src.enrollment import FaceEnroller
-from src.recognizer import SFaceRecognizer
+from src.resource_monitor import ResourceCost
+from src.service import FaceService
 
 
-def launch_gui(config: AppConfig) -> int:
-    from PyQt6.QtWidgets import QApplication
-    from src.gui.main_window import MainWindow
+def _print_resource_cost(
+    total: ResourceCost | None,
+    capture: ResourceCost | None = None,
+    processing: ResourceCost | None = None,
+) -> None:
+    if capture is not None and processing is not None:
+        print(f"  {capture.format_summary('Camera Capture Cost')}")
+        print(f"  {processing.format_summary('Model/DB Processing Cost')}")
+    if total is not None:
+        print(f"  {total.format_summary('Total CPU/RAM Cost')}")
 
-    app = QApplication(sys.argv)
-    window = MainWindow(config=config)
-    window.show()
-    return app.exec()
+
+def _result_to_json(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, indent=2)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Local CPU-only Face Recognition Application (YuNet + SFace)"
+        description="Face Recognition CLI & FastAPI Server (YuNet + SFace)"
     )
-    sub = parser.add_subparsers(dest="command")
+    sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("gui", help="Launch the PyQt6 desktop GUI (default)")
+    p_rec = sub.add_parser(
+        "recognize",
+        help="Authenticate by opening camera, recording a few seconds, and recognizing",
+    )
+    p_rec.add_argument(
+        "--duration",
+        type=float,
+        default=None,
+        help="Camera recording seconds (default: 3.0)",
+    )
+    p_rec.add_argument("--camera", type=int, default=None, help="Camera index (default: 0)")
+    p_rec.add_argument("--json", action="store_true", help="Output JSON result")
 
-    p_vid = sub.add_parser("enroll-video", help="Enroll an identity from a local video")
+    p_cam = sub.add_parser(
+        "enroll",
+        aliases=["enroll"],
+        help="Open camera, record video, close camera, and enroll identity",
+    )
+    p_cam.add_argument("--name", required=True, help="Person name")
+    p_cam.add_argument(
+        "--duration",
+        type=float,
+        default=None,
+        help="Camera recording seconds (default: 6.0)",
+    )
+    p_cam.add_argument("--camera", type=int, default=None, help="Camera index (default: 0)")
+    p_cam.add_argument("--mode", choices=["replace", "append"], default="replace")
+    p_cam.add_argument("--json", action="store_true", help="Output JSON result")
+
+    p_vid = sub.add_parser("enroll-video", help="Enroll an identity from a local video file")
     p_vid.add_argument("--name", required=True, help="Person name")
     p_vid.add_argument("--video", required=True, help="Path to local video file")
     p_vid.add_argument("--mode", choices=["replace", "append"], default="replace")
+    p_vid.add_argument("--json", action="store_true", help="Output JSON result")
 
-    p_wc = sub.add_parser("enroll-webcam", help="Enroll an identity from webcam")
-    p_wc.add_argument("--name", required=True, help="Person name")
-    p_wc.add_argument("--duration", type=float, default=8.0, help="Capture seconds (5-10)")
-    p_wc.add_argument("--camera", type=int, default=0, help="Webcam index")
-    p_wc.add_argument("--mode", choices=["replace", "append"], default="replace")
-
-    sub.add_parser("list", help="List enrolled identities")
+    p_list = sub.add_parser("list", help="List enrolled identities")
+    p_list.add_argument("--json", action="store_true", help="Output JSON result")
 
     p_del = sub.add_parser("delete", help="Delete an enrolled identity by name")
     p_del.add_argument("--name", required=True, help="Person name to delete")
 
+    p_srv = sub.add_parser("serve", help="Run the FastAPI HTTP server")
+    p_srv.add_argument("--host", default="127.0.0.1", help="Bind host")
+    p_srv.add_argument("--port", type=int, default=8000, help="Bind port")
+
     args = parser.parse_args(argv)
     config = AppConfig()
 
-    if args.command in (None, "gui"):
-        return launch_gui(config)
+    if args.command == "serve":
+        import uvicorn
 
-    db = FaceDatabase(config)
+        uvicorn.run("src.api:app", host=args.host, port=args.port, reload=False)
+        return 0
+
+    service = FaceService(config=config)
 
     if args.command == "list":
-        records = db.list_identities()
+        records = service.list_identities()
+        if args.json:
+            print(
+                _result_to_json(
+                    {
+                        "count": len(records),
+                        "identities": [
+                            {
+                                "id": r.id,
+                                "name": r.display_name,
+                                "sample_count": r.sample_count,
+                                "avg_quality": round(r.avg_quality, 3),
+                                "source_type": r.source_type,
+                            }
+                            for r in records
+                        ],
+                    }
+                )
+            )
+            return 0
         if not records:
             print("No identities enrolled.")
         for rec in records:
@@ -66,34 +120,92 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "delete":
-        ok = db.delete_identity(args.name)
+        ok = service.delete_identity(args.name)
         print(f"Deleted '{args.name}'" if ok else f"Identity '{args.name}' not found.")
         return 0 if ok else 1
 
-    detector = YuNetDetector(
-        model_path=config.yunet_model_path,
-        input_size=(config.frame_width, config.frame_height),
-        conf_threshold=config.det_conf_threshold,
-        nms_threshold=config.det_nms_threshold,
-        top_k=config.det_top_k,
-        input_scale=config.det_input_scale,
-    )
-    recognizer = SFaceRecognizer(model_path=config.sface_model_path)
-    enroller = FaceEnroller(config, detector, recognizer, db)
-
-    if args.command == "enroll-video":
-        res = enroller.enroll_from_video(args.name, args.video, mode=args.mode)
-        print(res.message)
+    if args.command == "recognize":
+        res = service.recognize_from_camera(
+            duration_seconds=args.duration,
+            camera_index=args.camera,
+        )
+        if args.json:
+            print(
+                _result_to_json(
+                    {
+                        "success": res.success,
+                        "name": res.name,
+                        "similarity": round(res.similarity, 4),
+                        "max_similarity": round(res.max_similarity, 4),
+                        # "confirmed_frames": res.confirmed_frames,
+                        # "frames_processed": res.frames_processed,
+                        # "faces_detected": res.faces_detected,
+                        # "elapsed_seconds": round(res.elapsed_seconds, 3),
+                        # "message": res.message,
+                        # "resource_cost": res.resource_cost.to_dict() if res.resource_cost else None,
+                        # "capture_cost": res.capture_cost.to_dict() if res.capture_cost else None,
+                        "processing_cost": res.processing_cost.to_dict() if res.processing_cost else None,
+                    }
+                )
+            )
+        else:
+            print(res.message)
+            _print_resource_cost(res.resource_cost, res.capture_cost, res.processing_cost)
         return 0 if res.success else 1
 
-    if args.command == "enroll-webcam":
-        res = enroller.enroll_from_webcam(
-            args.name,
+    if args.command in ("enroll","enroll-camera", "enroll-webcam"):
+        res = service.enroll_from_camera(
+            name=args.name,
             duration_seconds=args.duration,
             camera_index=args.camera,
             mode=args.mode,
         )
-        print(res.message)
+        if args.json:
+            print(
+                _result_to_json(
+                    {
+                        "success": res.success,
+                        "name": res.record.display_name if res.record else None,
+                        "sample_count": res.stored_samples,
+                        "collected_raw_samples": res.collected_raw_samples,
+                        "frames_processed": res.frames_processed,
+                        "elapsed_seconds": round(res.elapsed_seconds, 3),
+                        "message": res.message,
+                        "resource_cost": res.resource_cost.to_dict() if res.resource_cost else None,
+                        "capture_cost": res.capture_cost.to_dict() if res.capture_cost else None,
+                        "processing_cost": res.processing_cost.to_dict() if res.processing_cost else None,
+                    }
+                )
+            )
+        else:
+            print(res.message)
+            _print_resource_cost(res.resource_cost, res.capture_cost, res.processing_cost)
+        return 0 if res.success else 1
+
+    if args.command == "enroll-video":
+        res = service.enroll_from_video(
+            name=args.name,
+            video_path=args.video,
+            mode=args.mode,
+        )
+        if args.json:
+            print(
+                _result_to_json(
+                    {
+                        "success": res.success,
+                        "name": res.record.display_name if res.record else None,
+                        "sample_count": res.stored_samples,
+                        "collected_raw_samples": res.collected_raw_samples,
+                        "frames_processed": res.frames_processed,
+                        "elapsed_seconds": round(res.elapsed_seconds, 3),
+                        "message": res.message,
+                        "resource_cost": res.resource_cost.to_dict() if res.resource_cost else None,
+                    }
+                )
+            )
+        else:
+            print(res.message)
+            _print_resource_cost(res.resource_cost)
         return 0 if res.success else 1
 
     return 1

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -93,7 +94,7 @@ class FaceDatabase:
         return conn
 
     def _init_schema(self) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, contextlib.closing(self._connect()) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS identities (
@@ -128,7 +129,7 @@ class FaceDatabase:
         )
 
     def list_identities(self) -> list[IdentityRecord]:
-        with self._lock, self._connect() as conn:
+        with self._lock, contextlib.closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT * FROM identities ORDER BY display_name COLLATE NOCASE ASC"
             ).fetchall()
@@ -138,7 +139,7 @@ class FaceDatabase:
         clean = name.strip()
         if not clean:
             return None
-        with self._lock, self._connect() as conn:
+        with self._lock, contextlib.closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT * FROM identities WHERE name = ? COLLATE NOCASE", (clean,)
             ).fetchone()
@@ -168,7 +169,7 @@ class FaceDatabase:
 
         now = _utc_now_iso()
 
-        with self._lock, self._connect() as conn:
+        with self._lock, contextlib.closing(self._connect()) as conn:
             existing_row = conn.execute(
                 "SELECT * FROM identities WHERE name = ? COLLATE NOCASE", (display_name,)
             ).fetchone()
@@ -269,7 +270,7 @@ class FaceDatabase:
 
     def delete_identity(self, name_or_id: str | int) -> bool:
         """Delete an identity and remove its local embedding and thumbnail files."""
-        with self._lock, self._connect() as conn:
+        with self._lock, contextlib.closing(self._connect()) as conn:
             if isinstance(name_or_id, int):
                 row = conn.execute(
                     "SELECT * FROM identities WHERE id = ?", (name_or_id,)
