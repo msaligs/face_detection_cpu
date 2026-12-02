@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    val = os.getenv(name)
+    if val is None:
+        return default
+    return val.strip().lower() in ("1", "true", "yes", "on")
 
 
 @dataclass
@@ -20,19 +28,21 @@ class AppConfig:
     sface_model_path: Path = field(
         default_factory=lambda: PROJECT_ROOT / "models" / "face_recognition_sface_2021dec.onnx"
     )
-    data_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "data")
-    db_path: Path = field(default_factory=lambda: PROJECT_ROOT / "data" / "face_db.sqlite")
-    embeddings_dir: Path = field(
-        default_factory=lambda: PROJECT_ROOT / "data" / "embeddings"
+    data_dir: Path = field(
+        default_factory=lambda: Path(os.getenv("DATA_DIR", str(PROJECT_ROOT / "data")))
     )
-    thumbnails_dir: Path = field(
-        default_factory=lambda: PROJECT_ROOT / "data" / "thumbnails"
-    )
+    db_path: Path | None = None
+    embeddings_dir: Path | None = None
+    thumbnails_dir: Path | None = None
+
+    # Feature flags
+    allow_delete: bool = field(default_factory=lambda: _env_bool("ALLOW_DELETE", False))
 
     # Webcam / Frame geometry
     camera_index: int = 0
     frame_width: int = 640
     frame_height: int = 480
+    max_inference_dim: int = 960
 
     # YuNet detection parameters
     det_conf_threshold: float = 0.75
@@ -70,8 +80,24 @@ class AppConfig:
     confirm_frames: int = 2
     hysteresis_margin: float = 0.04
 
+    def __post_init__(self) -> None:
+        self.data_dir = Path(self.data_dir)
+        if self.db_path is None:
+            self.db_path = self.data_dir / "face_db.sqlite"
+        else:
+            self.db_path = Path(self.db_path)
+        if self.embeddings_dir is None:
+            self.embeddings_dir = self.data_dir / "embeddings"
+        else:
+            self.embeddings_dir = Path(self.embeddings_dir)
+        if self.thumbnails_dir is None:
+            self.thumbnails_dir = self.data_dir / "thumbnails"
+        else:
+            self.thumbnails_dir = Path(self.thumbnails_dir)
+
     def ensure_dirs(self) -> None:
         """Create local storage directories if they do not exist."""
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        assert self.embeddings_dir is not None and self.thumbnails_dir is not None
         self.embeddings_dir.mkdir(parents=True, exist_ok=True)
         self.thumbnails_dir.mkdir(parents=True, exist_ok=True)

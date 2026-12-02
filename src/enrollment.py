@@ -43,6 +43,8 @@ class EnrollmentResult:
     frames_processed: int
     elapsed_seconds: float
     message: str
+    status: str = "enrolled"
+    code: str = "ENROLLED"
     thumbnails: list[np.ndarray] = field(default_factory=list)
 
 
@@ -110,13 +112,29 @@ class FaceEnroller:
         vpath = Path(video_path)
         if not vpath.exists():
             return EnrollmentResult(
-                False, None, 0, 0, 0, 0.0, f"Video file not found: {vpath}"
+                False,
+                None,
+                0,
+                0,
+                0,
+                0.0,
+                f"Video file not found: {vpath}",
+                status="video_not_found",
+                code="VIDEO_NOT_FOUND",
             )
 
         cap = cv2.VideoCapture(str(vpath))
         if not cap.isOpened():
             return EnrollmentResult(
-                False, None, 0, 0, 0, 0.0, f"Could not open video: {vpath}"
+                False,
+                None,
+                0,
+                0,
+                0,
+                0.0,
+                f"Could not open video: {vpath}",
+                status="invalid_video",
+                code="INVALID_VIDEO",
             )
 
         try:
@@ -146,6 +164,8 @@ class FaceEnroller:
                         frames_inspected,
                         time.perf_counter() - t0,
                         "Enrollment cancelled by user.",
+                        status="cancelled",
+                        code="CANCELLED",
                     )
 
                 ok, frame = cap.read()
@@ -157,6 +177,15 @@ class FaceEnroller:
                     continue
 
                 frames_inspected += 1
+                h, w = frame.shape[:2]
+                max_dim = self.config.max_inference_dim
+                if max_dim > 0 and max(h, w) > max_dim:
+                    scale = float(max_dim) / float(max(h, w))
+                    frame = cv2.resize(
+                        frame,
+                        (max(64, int(round(w * scale))), max(64, int(round(h * scale)))),
+                        interpolation=cv2.INTER_AREA,
+                    )
                 face, qual, aligned, emb, msg = self._process_candidate_frame(frame)
                 latest_thumb = None
                 if emb is not None and qual is not None and aligned is not None:
@@ -243,6 +272,8 @@ class FaceEnroller:
                 frames_processed=rec.frames_captured,
                 elapsed_seconds=time.perf_counter() - t0,
                 message=rec.message,
+                status="camera_error",
+                code="CAMERA_ERROR",
             )
 
         try:
@@ -306,6 +337,8 @@ class FaceEnroller:
                     f"(minimum {self.config.enroll_min_samples} required). "
                     "Ensure good lighting and a clear front-facing view."
                 ),
+                status="insufficient_samples",
+                code="INSUFFICIENT_SAMPLES",
                 thumbnails=thumbs,
             )
 

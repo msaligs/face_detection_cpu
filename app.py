@@ -16,7 +16,7 @@ def _result_to_json(payload: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Face Recognition CLI & FastAPI Server (YuNet + SFace)"
+        description="Face Recognition CLI & FastAPI Server"
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -107,7 +107,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "delete":
-        ok = service.delete_identity(args.name)
+        try:
+            ok = service.delete_identity(args.name)
+        except PermissionError as exc:
+            print(str(exc))
+            return 1
         print(f"Deleted '{args.name}'" if ok else f"Identity '{args.name}' not found.")
         return 0 if ok else 1
 

@@ -1,0 +1,28 @@
+services:
+  face-recognition-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: face_recognition_api
+    ports:
+      - "${FACE_API_PORT:-8000}:8000"
+    volumes:
+      - ./data:/app/data
+    environment:
+      DATA_DIR: /app/data
+      ALLOW_DELETE: "false"
+      CORS_ORIGINS: "*"
+    networks:
+      - face_network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+networks:
+  face_network:
+    name: face_recognition_network
+    driver: bridge
