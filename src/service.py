@@ -14,7 +14,7 @@ import numpy as np
 
 from src.camera import record_camera_clip
 from src.config import AppConfig
-from src.database import FaceDatabase, IdentityRecord
+from src.database import AuthLogRecord, FaceDatabase, UserRecord
 from src.enrollment import EnrollmentResult, FaceEnroller
 from src.pipeline import FaceRecognitionPipeline
 
@@ -36,6 +36,10 @@ class RecognitionResult:
     code: str = "AUTHENTICATED"
     identity_id: int | None = None
     threshold: float = 0.38
+    auth_log_id: int | None = None
+    auth_date: str | None = None
+    auth_time: str | None = None
+    authenticated_at: str | None = None
 
 
 def _fit_frame_max_dim(frame: np.ndarray, max_dim: int) -> np.ndarray:
@@ -67,12 +71,37 @@ class FaceService:
         )
         self._lock = threading.Lock()
 
-    def list_identities(self) -> list[IdentityRecord]:
-        """Return all enrolled identities."""
-        return self.database.list_identities()
+    def list_identities(self) -> list[UserRecord]:
+        """Return all users in the 'users' table."""
+        return self.database.list_users()
+
+    def list_authentications(
+        self,
+        person: str | None = None,
+        user_id: int | None = None,
+        date: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        time_from: str | None = None,
+        time_to: str | None = None,
+        authenticated: bool | None = None,
+        limit: int = 100,
+    ) -> list[AuthLogRecord]:
+        """Return recorded authentication history matching the given filters."""
+        return self.database.list_authentications(
+            person=person,
+            user_id=user_id,
+            date=date,
+            date_from=date_from,
+            date_to=date_to,
+            time_from=time_from,
+            time_to=time_to,
+            authenticated=authenticated,
+            limit=limit,
+        )
 
     def delete_identity(self, name_or_id: str | int) -> bool:
-        """Delete an enrolled identity when deletion is enabled."""
+        """Delete an enrolled user when deletion is enabled."""
         if not self.config.allow_delete:
             raise PermissionError("Identity deletion is currently disabled.")
         with self._lock:
@@ -85,9 +114,13 @@ class FaceService:
         self,
         name: str,
         video_path: str | Path,
+        email: str = "",
+        phone: str = "",
+        status: bool = True,
+        faceStatus: bool = True,
         mode: str = "replace",
     ) -> EnrollmentResult:
-        """Enroll an identity directly from a video file."""
+        """Enroll a user directly from a video file."""
         clean_name = " ".join(name.strip().split())
         if not clean_name:
             return EnrollmentResult(
@@ -97,7 +130,7 @@ class FaceService:
                 0,
                 0,
                 0.0,
-                "Person name cannot be empty.",
+                "fullName cannot be empty.",
                 status="invalid_input",
                 code="INVALID_NAME",
             )
@@ -106,6 +139,10 @@ class FaceService:
             res = self.enroller.enroll_from_video(
                 person_name=clean_name,
                 video_path=video_path,
+                email=email,
+                phone=phone,
+                status=status,
+                faceStatus=faceStatus,
                 mode=mode,
                 source_type="video",
             )
@@ -116,12 +153,16 @@ class FaceService:
     def enroll_from_camera(
         self,
         name: str,
+        email: str = "",
+        phone: str = "",
+        status: bool = True,
+        faceStatus: bool = True,
         duration_seconds: float | None = None,
         camera_index: int | None = None,
         mode: str = "replace",
         capture_factory: Callable[[int], cv2.VideoCapture] | None = None,
     ) -> EnrollmentResult:
-        """Open camera, record video, release camera, and enroll the identity."""
+        """Open camera, record video, release camera, and enroll the user."""
         clean_name = " ".join(name.strip().split())
         if not clean_name:
             return EnrollmentResult(
@@ -131,7 +172,7 @@ class FaceService:
                 0,
                 0,
                 0.0,
-                "Person name cannot be empty.",
+                "fullName cannot be empty.",
                 status="invalid_input",
                 code="INVALID_NAME",
             )
@@ -139,6 +180,10 @@ class FaceService:
         with self._lock:
             res = self.enroller.enroll_from_camera(
                 person_name=clean_name,
+                email=email,
+                phone=phone,
+                status=status,
+                faceStatus=faceStatus,
                 duration_seconds=duration_seconds,
                 camera_index=camera_index,
                 mode=mode,
@@ -148,13 +193,33 @@ class FaceService:
                 self.pipeline.reload_gallery()
             return res
 
+    def _log_auth_result(
+        self, res: RecognitionResult, source_type: str
+    ) -> RecognitionResult:
+        log = self.database.record_authentication(
+            user_id=res.identity_id,
+            fullName=res.name,
+            authenticated=res.success,
+            status=res.status,
+            code=res.code,
+            similarity=res.similarity,
+            max_similarity=res.max_similarity,
+            source_type=source_type,
+            message=res.message,
+        )
+        res.auth_log_id = log.id
+        res.auth_date = log.auth_date
+        res.auth_time = log.auth_time
+        res.authenticated_at = log.authenticated_at
+        return res
+
     def recognize_from_camera(
         self,
         duration_seconds: float | None = None,
         camera_index: int | None = None,
         capture_factory: Callable[[int], cv2.VideoCapture] | None = None,
     ) -> RecognitionResult:
-        """Authenticate via camera recording."""
+        """Authenticate via camera recording and log the attempt."""
         t0 = time.perf_counter()
         dur = (
             self.config.auth_record_seconds
@@ -164,7 +229,7 @@ class FaceService:
 
         with self._lock:
             if self.pipeline.reload_gallery() == 0:
-                return RecognitionResult(
+                res = RecognitionResult(
                     success=False,
                     name=None,
                     similarity=0.0,
@@ -173,11 +238,12 @@ class FaceService:
                     frames_processed=0,
                     faces_detected=False,
                     elapsed_seconds=time.perf_counter() - t0,
-                    message="Authentication failed: No identities enrolled in the database.",
+                    message="Authentication failed: No active users enrolled in the database.",
                     status="no_enrolled_identities",
                     code="NO_ENROLLED_IDENTITIES",
                     threshold=self.config.similarity_threshold,
                 )
+                return self._log_auth_result(res, source_type="camera")
 
             rec = record_camera_clip(
                 config=self.config,
@@ -187,7 +253,7 @@ class FaceService:
             )
 
             if not rec.success or rec.video_path is None:
-                return RecognitionResult(
+                res = RecognitionResult(
                     success=False,
                     name=None,
                     similarity=0.0,
@@ -201,6 +267,7 @@ class FaceService:
                     code="CAMERA_ERROR",
                     threshold=self.config.similarity_threshold,
                 )
+                return self._log_auth_result(res, source_type="camera")
 
             try:
                 res = self._recognize_video_file(rec.video_path, t0=t0)
@@ -208,14 +275,14 @@ class FaceService:
                 rec.video_path.unlink(missing_ok=True)
 
             res.elapsed_seconds = time.perf_counter() - t0
-            return res
+            return self._log_auth_result(res, source_type="camera")
 
     def recognize_from_video(self, video_path: str | Path) -> RecognitionResult:
-        """Authenticate a person from a recorded video file (e.g. after platform liveness)."""
+        """Authenticate a person from a recorded video file and log the attempt."""
         t0 = time.perf_counter()
         vpath = Path(video_path)
         if not vpath.exists() or not vpath.is_file():
-            return RecognitionResult(
+            res = RecognitionResult(
                 success=False,
                 name=None,
                 similarity=0.0,
@@ -229,10 +296,11 @@ class FaceService:
                 code="VIDEO_NOT_FOUND",
                 threshold=self.config.similarity_threshold,
             )
+            return self._log_auth_result(res, source_type="video")
 
         with self._lock:
             if self.pipeline.reload_gallery() == 0:
-                return RecognitionResult(
+                res = RecognitionResult(
                     success=False,
                     name=None,
                     similarity=0.0,
@@ -241,13 +309,24 @@ class FaceService:
                     frames_processed=0,
                     faces_detected=False,
                     elapsed_seconds=time.perf_counter() - t0,
-                    message="Authentication failed: No identities enrolled in the database.",
+                    message="Authentication failed: No active users enrolled in the database.",
                     status="no_enrolled_identities",
                     code="NO_ENROLLED_IDENTITIES",
                     threshold=self.config.similarity_threshold,
                 )
+                return self._log_auth_result(res, source_type="video")
 
-            return self._recognize_video_file(vpath, t0=t0)
+            res = self._recognize_video_file(vpath, t0=t0)
+            return self._log_auth_result(res, source_type="video")
+
+    def _resolve_user_from_gallery_key(self, gallery_key: str) -> UserRecord | None:
+        if "#" in gallery_key:
+            maybe_id = gallery_key.rsplit("#", 1)[1]
+            if maybe_id.isdigit():
+                user = self.database.get_user(int(maybe_id))
+                if user is not None:
+                    return user
+        return self.database.get_user(gallery_key)
 
     def _recognize_video_file(self, video_path: Path, t0: float) -> RecognitionResult:
         cap = cv2.VideoCapture(str(video_path))
@@ -305,16 +384,17 @@ class FaceService:
             )
 
         if recognized_scores:
-            best_name, best_sims = max(
+            best_key, best_sims = max(
                 recognized_scores.items(),
                 key=lambda item: (len(item[1]), float(np.mean(item[1]))),
             )
             mean_sim = float(np.mean(best_sims))
             max_sim = float(np.max(best_sims))
-            rec = self.database.get_identity(best_name)
+            rec = self._resolve_user_from_gallery_key(best_key)
+            display_name = rec.fullName if rec is not None else best_key
             return RecognitionResult(
                 success=True,
-                name=best_name,
+                name=display_name,
                 similarity=mean_sim,
                 max_similarity=max_sim,
                 confirmed_frames=len(best_sims),
@@ -322,7 +402,7 @@ class FaceService:
                 faces_detected=True,
                 elapsed_seconds=time.perf_counter() - t0,
                 message=(
-                    f"Authentication successful: Recognized '{best_name}' "
+                    f"Authentication successful: Recognized '{display_name}' "
                     f"(similarity={mean_sim:.2f})."
                 ),
                 status="authenticated",

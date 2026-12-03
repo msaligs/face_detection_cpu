@@ -17,6 +17,19 @@ def _env_bool(name: str, default: bool) -> bool:
     return val.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _normalize_origin(origin: str) -> str:
+    cleaned = origin.strip()
+    return "*" if cleaned == "*" else cleaned.rstrip("/")
+
+
+def _env_list(name: str, default: list[str]) -> list[str]:
+    val = os.getenv(name)
+    if val is None:
+        return [_normalize_origin(item) for item in default if item.strip()]
+    items = [_normalize_origin(item) for item in val.split(",") if item.strip()]
+    return items or [_normalize_origin(item) for item in default if item.strip()]
+
+
 @dataclass
 class AppConfig:
     """Central configuration for detection, recognition, enrollment, and tracking."""
@@ -35,8 +48,14 @@ class AppConfig:
     embeddings_dir: Path | None = None
     thumbnails_dir: Path | None = None
 
-    # Feature flags
+    # Security & feature flags
     allow_delete: bool = field(default_factory=lambda: _env_bool("ALLOW_DELETE", False))
+    allowed_origins: list[str] = field(
+        default_factory=lambda: _env_list(
+            "ALLOWED_ORIGINS",
+            _env_list("CORS_ORIGINS", ["https://face-api-test.msaligs.workers.dev"]),
+        )
+    )
 
     # Webcam / Frame geometry
     camera_index: int = 0
@@ -81,6 +100,9 @@ class AppConfig:
     hysteresis_margin: float = 0.04
 
     def __post_init__(self) -> None:
+        self.allowed_origins = [
+            _normalize_origin(o) for o in self.allowed_origins if o and o.strip()
+        ]
         self.data_dir = Path(self.data_dir)
         if self.db_path is None:
             self.db_path = self.data_dir / "face_db.sqlite"

@@ -12,7 +12,7 @@ import numpy as np
 
 from src.camera import record_camera_clip
 from src.config import AppConfig
-from src.database import FaceDatabase, IdentityRecord
+from src.database import FaceDatabase, UserRecord
 from src.detector import DetectedFace, YuNetDetector
 from src.quality import QualityReport, assess_face_quality
 from src.recognizer import SFaceRecognizer
@@ -37,7 +37,7 @@ class EnrollmentResult:
     """Final outcome of an enrollment session."""
 
     success: bool
-    record: IdentityRecord | None
+    record: UserRecord | None
     collected_raw_samples: int
     stored_samples: int
     frames_processed: int
@@ -45,6 +45,10 @@ class EnrollmentResult:
     message: str
     status: str = "enrolled"
     code: str = "ENROLLED"
+    matched_existing: bool = False
+    kept_existing: bool = False
+    confidence: float = 0.0
+    previous_confidence: float | None = None
     thumbnails: list[np.ndarray] = field(default_factory=list)
 
 
@@ -77,7 +81,6 @@ class FaceEnroller:
             return None, None, None, None, "No face detected — face the camera"
 
         if len(faces) > 1:
-            # Allow enrollment only if primary face clearly dominates background faces (>= 2.2x area)
             a0 = float(faces[0].bbox[2] * faces[0].bbox[3])
             a1 = float(faces[1].bbox[2] * faces[1].bbox[3])
             if a0 < 2.2 * a1:
@@ -102,12 +105,16 @@ class FaceEnroller:
         self,
         person_name: str,
         video_path: str | Path,
+        email: str = "",
+        phone: str = "",
+        status: bool = True,
+        faceStatus: bool = True,
         mode: str = "replace",
         progress_cb: Callable[[EnrollmentStepStatus], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
         source_type: str = "video",
     ) -> EnrollmentResult:
-        """Enroll a person from a local video file."""
+        """Enroll a user from a local video file."""
         t0 = time.perf_counter()
         vpath = Path(video_path)
         if not vpath.exists():
@@ -227,6 +234,10 @@ class FaceEnroller:
 
         return self._finalize_enrollment(
             person_name=person_name,
+            email=email,
+            phone=phone,
+            status=status,
+            faceStatus=faceStatus,
             embeddings=embeddings,
             qualities=qualities,
             best_thumb=best_thumb,
@@ -240,6 +251,10 @@ class FaceEnroller:
     def enroll_from_camera(
         self,
         person_name: str,
+        email: str = "",
+        phone: str = "",
+        status: bool = True,
+        faceStatus: bool = True,
         duration_seconds: float | None = None,
         camera_index: int | None = None,
         mode: str = "replace",
@@ -280,6 +295,10 @@ class FaceEnroller:
             res = self.enroll_from_video(
                 person_name=person_name,
                 video_path=rec.video_path,
+                email=email,
+                phone=phone,
+                status=status,
+                faceStatus=faceStatus,
                 mode=mode,
                 progress_cb=progress_cb,
                 cancel_check=cancel_check,
@@ -294,6 +313,10 @@ class FaceEnroller:
     def enroll_from_webcam(
         self,
         person_name: str,
+        email: str = "",
+        phone: str = "",
+        status: bool = True,
+        faceStatus: bool = True,
         duration_seconds: float | None = None,
         camera_index: int | None = None,
         mode: str = "replace",
@@ -304,6 +327,10 @@ class FaceEnroller:
         """Backward-compatible alias for enroll_from_camera."""
         return self.enroll_from_camera(
             person_name=person_name,
+            email=email,
+            phone=phone,
+            status=status,
+            faceStatus=faceStatus,
             duration_seconds=duration_seconds,
             camera_index=camera_index,
             mode=mode,
@@ -315,6 +342,10 @@ class FaceEnroller:
     def _finalize_enrollment(
         self,
         person_name: str,
+        email: str,
+        phone: str,
+        status: bool,
+        faceStatus: bool,
         embeddings: list[np.ndarray],
         qualities: list[float],
         best_thumb: np.ndarray | None,
@@ -344,24 +375,60 @@ class FaceEnroller:
 
         emb_mat = np.vstack(embeddings).astype(np.float32)
         qual_arr = np.array(qualities, dtype=np.float32)
-        record = self.database.enroll_identity(
-            name=person_name,
+        outcome = self.database.enroll_user(
+            fullName=person_name,
+            email=email,
+            phone=phone,
             embeddings=emb_mat,
             qualities=qual_arr,
             source_type=source_type,
+            status=status,
+            faceStatus=faceStatus,
             thumbnail=best_thumb,
             mode=mode,
         )
+        rec = outcome.record
+
+        if outcome.matched_existing and outcome.previous_confidence is not None:
+            if outcome.replaced_embeddings:
+                res_status = "updated_higher_confidence"
+                res_code = "UPDATED_HIGHER_CONFIDENCE"
+                msg = (
+                    f"Existing embedding matched '{rec.fullName}'. "
+                    f"Replaced with higher-confidence samples "
+                    f"({outcome.new_confidence:.3f} > {outcome.previous_confidence:.3f}) "
+                    "and updated timestamp."
+                )
+            else:
+                res_status = "kept_existing_higher_confidence"
+                res_code = "KEPT_EXISTING_HIGHER_CONFIDENCE"
+                msg = (
+                    f"Existing embedding matched '{rec.fullName}'. "
+                    f"Kept existing higher-confidence samples "
+                    f"({outcome.previous_confidence:.3f} >= {outcome.new_confidence:.3f}) "
+                    "and updated timestamp."
+                )
+        else:
+            res_status = "enrolled"
+            res_code = "ENROLLED"
+            msg = (
+                f"Enrolled '{rec.fullName}' with {rec.sample_count} "
+                f"representative samples (from {len(embeddings)} valid captures)."
+            )
+
         return EnrollmentResult(
             success=True,
-            record=record,
+            record=rec,
             collected_raw_samples=len(embeddings),
-            stored_samples=record.sample_count,
+            stored_samples=rec.sample_count,
             frames_processed=frames_processed,
             elapsed_seconds=elapsed,
-            message=(
-                f"Enrolled '{record.display_name}' with {record.sample_count} "
-                f"representative samples (from {len(embeddings)} valid captures)."
-            ),
+            message=msg,
+            status=res_status,
+            code=res_code,
+            matched_existing=outcome.matched_existing,
+            kept_existing=not outcome.replaced_embeddings,
+            confidence=outcome.new_confidence,
+            previous_confidence=outcome.previous_confidence,
             thumbnails=thumbs,
         )

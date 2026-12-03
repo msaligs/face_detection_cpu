@@ -1,0 +1,556 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Edge Face Recognition</title>
+
+    <style>
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+            background: #f1f5f9;
+            margin: 0;
+            padding: 28px 16px;
+            color: #1e293b;
+        }
+
+        .container {
+            max-width: 960px;
+            margin: auto;
+            background: #ffffff;
+            padding: 28px;
+            border-radius: 14px;
+            box-shadow: 0 6px 20px rgba(15, 23, 42, 0.08);
+        }
+
+        h1 {
+            margin: 0 0 4px 0;
+            font-size: 24px;
+        }
+
+        h3 {
+            margin-top: 0;
+            margin-bottom: 12px;
+            color: #0f172a;
+        }
+
+        .subtitle {
+            margin: 0 0 16px 0;
+            color: #64748b;
+            font-size: 14px;
+        }
+
+        .status {
+            padding: 12px 14px;
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
+            border-left: 4px solid #2563eb;
+            border-radius: 8px;
+            margin: 14px 0 18px 0;
+            font-weight: 500;
+        }
+
+        .form-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+            gap: 12px;
+            margin-bottom: 12px;
+        }
+
+        .field {
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+        }
+
+        .field label {
+            font-size: 12px;
+            font-weight: 600;
+            color: #475569;
+        }
+
+        input, select {
+            padding: 10px 12px;
+            border: 1px solid #cbd5e1;
+            border-radius: 7px;
+            font-size: 14px;
+            background: #ffffff;
+            color: #0f172a;
+        }
+
+        input:focus, select:focus {
+            outline: none;
+            border-color: #2563eb;
+            box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+        }
+
+        .actions {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            align-items: center;
+        }
+
+        button {
+            padding: 10px 16px;
+            border: none;
+            border-radius: 7px;
+            background: #2563eb;
+            color: #ffffff;
+            font-size: 14px;
+            font-weight: 500;
+            cursor: pointer;
+        }
+
+        button:hover {
+            background: #1d4ed8;
+        }
+
+        button.secondary {
+            background: #475569;
+        }
+
+        button.secondary:hover {
+            background: #334155;
+        }
+
+        button:disabled {
+            opacity: 0.55;
+            cursor: not-allowed;
+        }
+
+        hr {
+            border: 0;
+            border-top: 1px solid #e2e8f0;
+            margin: 24px 0;
+        }
+
+        .table-wrap {
+            overflow-x: auto;
+            border: 1px solid #e2e8f0;
+            border-radius: 8px;
+            margin-top: 12px;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 13px;
+        }
+
+        th, td {
+            text-align: left;
+            padding: 10px 12px;
+            border-bottom: 1px solid #e2e8f0;
+            white-space: nowrap;
+        }
+
+        th {
+            background: #f8fafc;
+            color: #475569;
+            font-weight: 600;
+        }
+
+        td.msg-col {
+            white-space: normal;
+            min-width: 220px;
+        }
+
+        .badge {
+            display: inline-block;
+            padding: 3px 9px;
+            border-radius: 999px;
+            font-size: 12px;
+            font-weight: 600;
+        }
+
+        .badge.ok {
+            background: #dcfce7;
+            color: #166534;
+        }
+
+        .badge.fail {
+            background: #fee2e2;
+            color: #991b1b;
+        }
+
+        .empty-row {
+            text-align: center;
+            color: #64748b;
+            padding: 18px;
+        }
+
+        pre {
+            background: #0f172a;
+            color: #86efac;
+            padding: 15px;
+            border-radius: 8px;
+            overflow-x: auto;
+            white-space: pre-wrap;
+            font-size: 13px;
+        }
+    </style>
+</head>
+
+<body>
+
+<div class="container">
+
+    <h1>Face Recognition</h1>
+    <p class="subtitle">Edge Device API Integration &amp; Authentication History</p>
+
+    <div class="status" id="status">
+        Device Status: Not Connected
+    </div>
+
+    <div class="actions">
+        <button onclick="checkHealth()">Check Device Connection</button>
+        <button class="secondary" onclick="getUsers()">Get Enrolled Users</button>
+    </div>
+
+    <hr>
+
+    <h3>Face Recognition</h3>
+    <p class="subtitle">
+        Authenticate using the edge camera or upload a recorded liveness video.
+    </p>
+
+    <div class="actions">
+        <button onclick="recognizeFace()">Start Camera Recognition</button>
+        <input type="file" id="authVideoFile" accept="video/*">
+        <button class="secondary" onclick="recognizeFromVideo()">Authenticate From Video</button>
+    </div>
+
+    <hr>
+
+    <h3>Enroll New Person</h3>
+    <div class="form-grid">
+        <div class="field">
+            <label for="fullName">Full Name *</label>
+            <input type="text" id="fullName" placeholder="e.g. Shahid Khan">
+        </div>
+        <div class="field">
+            <label for="email">Email *</label>
+            <input type="email" id="email" placeholder="e.g. shahid@example.com">
+        </div>
+        <div class="field">
+            <label for="phone">Phone *</label>
+            <input type="tel" id="phone" placeholder="e.g. +91 9876543210">
+        </div>
+        <div class="field">
+            <label for="userStatus">Status</label>
+            <select id="userStatus">
+                <option value="true" selected>Active (true)</option>
+                <option value="false">Inactive (false)</option>
+            </select>
+        </div>
+        <div class="field">
+            <label for="faceStatus">Face Status</label>
+            <select id="faceStatus">
+                <option value="true" selected>Enabled (true)</option>
+                <option value="false">Disabled (false)</option>
+            </select>
+        </div>
+    </div>
+
+    <div class="actions">
+        <button onclick="enrollPerson()">Enroll Using Camera</button>
+    </div>
+
+    <hr>
+
+    <h3>Past Authentications</h3>
+    <form class="form-grid" onsubmit="event.preventDefault(); loadAuthHistory();">
+        <div class="field">
+            <label for="filterPerson">Person Name</label>
+            <input type="text" id="filterPerson" placeholder="Filter by fullName">
+        </div>
+        <div class="field">
+            <label for="filterDateFrom">Date From</label>
+            <input type="date" id="filterDateFrom">
+        </div>
+        <div class="field">
+            <label for="filterDateTo">Date To</label>
+            <input type="date" id="filterDateTo">
+        </div>
+        <div class="field">
+            <label for="filterTimeFrom">Time From</label>
+            <input type="time" id="filterTimeFrom">
+        </div>
+        <div class="field">
+            <label for="filterTimeTo">Time To</label>
+            <input type="time" id="filterTimeTo">
+        </div>
+        <div class="field">
+            <label for="filterOutcome">Outcome</label>
+            <select id="filterOutcome">
+                <option value="">All</option>
+                <option value="true">Authenticated</option>
+                <option value="false">Failed / Unknown</option>
+            </select>
+        </div>
+        <div class="field" style="justify-content: flex-end;">
+            <div class="actions">
+                <button type="submit">View Authentications</button>
+                <button type="button" class="secondary" onclick="resetAuthFilters()">Reset</button>
+            </div>
+        </div>
+    </form>
+
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>ID</th>
+                    <th>Date</th>
+                    <th>Time</th>
+                    <th>Person</th>
+                    <th>Result</th>
+                    <th>Code</th>
+                    <th>Similarity</th>
+                    <th>Source</th>
+                    <th>Message</th>
+                </tr>
+            </thead>
+            <tbody id="authHistoryBody">
+                <tr>
+                    <td colspan="9" class="empty-row">Click "View Authentications" to load records.</td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+
+    <hr>
+
+    <h3>API Response</h3>
+    <pre id="output">Waiting for API response...</pre>
+
+</div>
+
+<script>
+const API = "http://127.0.0.1:8000";
+
+function showResponse(data) {
+    document.getElementById("output").textContent =
+        JSON.stringify(data, null, 2);
+}
+
+function setStatus(message) {
+    document.getElementById("status").textContent = message;
+}
+
+function escapeHtml(text) {
+    const div = document.createElement("div");
+    div.textContent = text == null ? "" : String(text);
+    return div.innerHTML;
+}
+
+async function apiRequest(endpoint, options = {}) {
+    const response = await fetch(API + endpoint, {
+        ...options,
+        targetAddressSpace: "loopback"
+    });
+
+    const data = await response.json();
+
+    if (!response.ok) {
+        throw new Error(
+            data.message || data.detail || JSON.stringify(data)
+        );
+    }
+
+    return data;
+}
+
+// 1. Health check
+async function checkHealth() {
+    try {
+        setStatus("Connecting to edge device...");
+        const data = await apiRequest("/health");
+        setStatus("Connected to Face Recognition Service (Users: " + data.enrolled_users + ")");
+        showResponse(data);
+        loadAuthHistory();
+    } catch (error) {
+        setStatus("Device Connection Failed");
+        showResponse({ error: error.message });
+    }
+}
+
+// 2. Get enrolled users
+async function getUsers() {
+    try {
+        const data = await apiRequest("/users");
+        showResponse(data);
+    } catch (error) {
+        showResponse({ error: error.message });
+    }
+}
+
+// 3a. Recognize face using local camera
+async function recognizeFace() {
+    try {
+        setStatus("Face recognition in progress...");
+        const data = await apiRequest("/recognize", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                duration_seconds: 3.0,
+                camera_index: 0
+            })
+        });
+
+        setStatus(
+            data.authenticated
+                ? "Authenticated: " + (data.fullName || data.name || "Unknown")
+                : "Recognition: " + (data.status || "Not authenticated")
+        );
+        showResponse(data);
+        loadAuthHistory();
+    } catch (error) {
+        setStatus("Recognition Failed");
+        showResponse({ error: error.message });
+    }
+}
+
+// 3b. Recognize face from uploaded video
+async function recognizeFromVideo() {
+    const fileInput = document.getElementById("authVideoFile");
+    if (!fileInput.files || fileInput.files.length === 0) {
+        alert("Please select a video file first.");
+        return;
+    }
+
+    try {
+        setStatus("Authenticating from uploaded video...");
+        const formData = new FormData();
+        formData.append("video", fileInput.files[0]);
+
+        const data = await apiRequest("/recognize/video", {
+            method: "POST",
+            body: formData
+        });
+
+        setStatus(
+            data.authenticated
+                ? "Authenticated: " + (data.fullName || data.name || "Unknown")
+                : "Recognition: " + (data.status || "Not authenticated")
+        );
+        showResponse(data);
+        loadAuthHistory();
+    } catch (error) {
+        setStatus("Video Authentication Failed");
+        showResponse({ error: error.message });
+    }
+}
+
+// 4. Enroll using local camera
+async function enrollPerson() {
+    const fullName = document.getElementById("fullName").value.trim();
+    const email = document.getElementById("email").value.trim();
+    const phone = document.getElementById("phone").value.trim();
+    const status = document.getElementById("userStatus").value === "true";
+    const faceStatus = document.getElementById("faceStatus").value === "true";
+
+    if (!fullName || !email || !phone) {
+        alert("Full Name, Email, and Phone are mandatory.");
+        return;
+    }
+
+    try {
+        setStatus("Enrolling person...");
+        const data = await apiRequest("/enroll/camera", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                fullName: fullName,
+                email: email,
+                phone: phone,
+                status: status,
+                faceStatus: faceStatus,
+                duration_seconds: 6.0,
+                camera_index: 0,
+                mode: "replace"
+            })
+        });
+
+        setStatus(data.message || "Enrollment request completed");
+        showResponse(data);
+    } catch (error) {
+        setStatus("Enrollment Failed");
+        showResponse({ error: error.message });
+    }
+}
+
+// 5. Query past authentications
+async function loadAuthHistory() {
+    const params = new URLSearchParams();
+    const person = document.getElementById("filterPerson").value.trim();
+    const dateFrom = document.getElementById("filterDateFrom").value;
+    const dateTo = document.getElementById("filterDateTo").value;
+    const timeFrom = document.getElementById("filterTimeFrom").value;
+    const timeTo = document.getElementById("filterTimeTo").value;
+    const outcome = document.getElementById("filterOutcome").value;
+
+    if (person) params.set("person", person);
+    if (dateFrom) params.set("date_from", dateFrom);
+    if (dateTo) params.set("date_to", dateTo);
+    if (timeFrom) params.set("time_from", timeFrom);
+    if (timeTo) params.set("time_to", timeTo);
+    if (outcome !== "") params.set("authenticated", outcome);
+    params.set("limit", "100");
+
+    try {
+        const data = await apiRequest("/authentications?" + params.toString());
+        renderAuthTable(data.records || []);
+        showResponse(data);
+    } catch (error) {
+        renderAuthTable([]);
+        showResponse({ error: error.message });
+    }
+}
+
+function renderAuthTable(records) {
+    const tbody = document.getElementById("authHistoryBody");
+    if (!records.length) {
+        tbody.innerHTML =
+            '<tr><td colspan="9" class="empty-row">No matching authentication records found.</td></tr>';
+        return;
+    }
+
+    tbody.innerHTML = records.map((rec) => {
+        const badge = rec.authenticated
+            ? '<span class="badge ok">Authenticated</span>'
+            : '<span class="badge fail">Failed</span>';
+        return (
+            "<tr>" +
+            "<td>" + escapeHtml(rec.id) + "</td>" +
+            "<td>" + escapeHtml(rec.auth_date) + "</td>" +
+            "<td>" + escapeHtml(rec.auth_time) + "</td>" +
+            "<td>" + escapeHtml(rec.fullName || "UNKNOWN") + "</td>" +
+            "<td>" + badge + "</td>" +
+            "<td>" + escapeHtml(rec.code) + "</td>" +
+            "<td>" + Number(rec.similarity || 0).toFixed(3) + "</td>" +
+            "<td>" + escapeHtml(rec.source_type) + "</td>" +
+            '<td class="msg-col">' + escapeHtml(rec.message) + "</td>" +
+            "</tr>"
+        );
+    }).join("");
+}
+
+function resetAuthFilters() {
+    document.getElementById("filterPerson").value = "";
+    document.getElementById("filterDateFrom").value = "";
+    document.getElementById("filterDateTo").value = "";
+    document.getElementById("filterTimeFrom").value = "";
+    document.getElementById("filterTimeTo").value = "";
+    document.getElementById("filterOutcome").value = "";
+    loadAuthHistory();
+}
+</script>
+
+</body>
+</html>
