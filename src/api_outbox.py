@@ -29,13 +29,8 @@ class DeliveryResponse:
 SenderFn = Callable[[str, str, dict[str, str], bytes, float], DeliveryResponse]
 
 
-def default_http_sender(
-    url: str,
-    method: str,
-    headers: dict[str, str],
-    body: bytes,
-    timeout: float,
-) -> DeliveryResponse:
+def default_http_sender(url: str,method: str,headers: dict[str, str],
+    body: bytes,timeout: float,) -> DeliveryResponse:
     req = urllib.request.Request(url=url, data=body, headers=headers, method=method.upper())
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -47,8 +42,15 @@ def default_http_sender(
             )
     except urllib.error.HTTPError as exc:
         code = int(exc.code)
+        detail = exc.reason
+        try:
+            body_text = exc.read().decode("utf-8", errors="replace").strip()
+            if body_text:
+                detail = f"{exc.reason} | body={body_text[:300]}"
+        except Exception:
+            pass
         return DeliveryResponse(
-            False, code, code >= 500 or code in (408, 429), f"HTTP {code}: {exc.reason}"
+            False, code, code >= 500 or code in (408, 429), f"HTTP {code}: {detail}"
         )
     except urllib.error.URLError as exc:
         return DeliveryResponse(False, None, True, f"Network error: {exc.reason}")
@@ -59,11 +61,7 @@ def default_http_sender(
 class APIOutboxWorker:
     """Delivers pending attendance events from SQLite outbox in the background."""
 
-    def __init__(
-        self,
-        database: FaceDatabase,
-        config: APIConfig,
-        sender: SenderFn | None = None,
+    def __init__(self,database: FaceDatabase,config: APIConfig,sender: SenderFn | None = None,
     ) -> None:
         self.database = database
         self.config = config
@@ -110,7 +108,11 @@ class APIOutboxWorker:
         return min(cap, exp + exp * random.uniform(0.0, 0.15))
 
     def _build_headers(self, item: OutboxItem) -> dict[str, str]:
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "Rastaa-Attendance-Edge/1.0",
+        }
         for k, v in self.config.headers.items():
             headers[str(k)] = str(v)
         if self.config.bearer_token:

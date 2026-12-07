@@ -62,19 +62,33 @@ schedule:
   enabled: true              # Set true to restrict running to operating hours/days
   timezone: "Asia/Kolkata"
   operating_days: ["mon", "tue", "wed", "thu", "fri", "sat"]
-  start_time: "20:00"
-  end_time: "20:30"
+  start_time: "00:00"
+  end_time: "21:59"
   outside_hours_poll_seconds: 15.0
 
 api:
-  enabled: false              # Toggle ON/OFF; local SQLite attendance & outbox always run
-  endpoint_url: "http://127.0.0.1:9000/api/attendance"
+  enabled: true              # Toggle ON/OFF; local SQLite attendance & outbox always run
+  endpoint_url: ""
+  method: "POST"
   timeout_seconds: 5.0
+  headers:
+    client-app-id: ""
+    client-secret: ""
   bearer_token: ""
+  idempotency_header: "Idempotency-Key"
   poll_interval_seconds: 2.0
   base_backoff_seconds: 2.0
   max_backoff_seconds: 120.0
   max_attempts: 10
+  payload:
+    timestamp_format: "utc"   # "utc" -> 2026-12-07T03:45:00Z | "local" -> local ISO
+    include_image: true
+    image_jpeg_quality: 85
+    fields:                   # Map JSON output keys -> internal event attributes
+      userId: "user_id"
+      timestamp: "timestamp"
+      image: "image_base64"
+    extra_fields: {}
 
 opencv:
   num_threads: 4

@@ -132,6 +132,21 @@ class ScheduleConfig:
 
 
 @dataclass
+class APIPayloadConfig:
+    timestamp_format: str = "utc"  # "utc" (2026-12-07T03:45:00Z) or "local"
+    include_image: bool = True
+    image_jpeg_quality: int = 85
+    fields: dict[str, str] = field(
+        default_factory=lambda: {
+            "userId": "user_id",
+            "timestamp": "timestamp",
+            "image": "image_base64",
+        }
+    )
+    extra_fields: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
 class APIConfig:
     enabled: bool = False
     endpoint_url: str = ""
@@ -145,6 +160,10 @@ class APIConfig:
     max_backoff_seconds: float = 120.0
     max_attempts: int = 10
     batch_size: int = 10
+    payload: APIPayloadConfig = field(default_factory=APIPayloadConfig)
+
+    def __post_init__(self) -> None:
+        self.endpoint_url = (self.endpoint_url or "").strip()
 
 
 @dataclass
@@ -235,6 +254,12 @@ class AppConfig:
         if rec_cfg.model_path is not None:
             rec_cfg.model_path = _resolve_path(rec_cfg.model_path, base_dir)
 
+        raw_api = dict(raw.get("api") or {})
+        raw_payload = raw_api.pop("payload", None)
+        api_cfg = _merge(APIConfig, raw_api)
+        if isinstance(raw_payload, dict):
+            api_cfg.payload = _merge(APIPayloadConfig, raw_payload)
+
         return cls(
             paths=paths_cfg,
             camera=_merge(CameraConfig, raw.get("camera")),
@@ -244,6 +269,6 @@ class AppConfig:
             recognition=rec_cfg,
             quality=_merge(QualityConfig, raw.get("quality")),
             schedule=_merge(ScheduleConfig, raw.get("schedule")),
-            api=_merge(APIConfig, raw.get("api")),
+            api=api_cfg,
             opencv=_merge(OpenCVConfig, raw.get("opencv")),
         )

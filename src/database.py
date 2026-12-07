@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
@@ -74,6 +74,22 @@ class OutboxItem:
     created_at: str
     updated_at: str
     delivered_at: str | None
+
+
+def _format_api_timestamp(marked_at: str, fmt: str) -> str:
+    """Format ISO timestamp as UTC ('...Z') or local ISO string."""
+    if not marked_at:
+        dt = datetime.now(timezone.utc)
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ") if fmt == "utc" else dt.isoformat()
+    if (fmt or "utc").strip().lower() == "local":
+        return marked_at
+    try:
+        dt = datetime.fromisoformat(marked_at)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return marked_at
 
 
 def _now_iso() -> str:
@@ -408,6 +424,7 @@ class FaceDatabase:
         max_attempts: int = 10,
         user_email: str = "",
         user_phone: str = "",
+        image_base64: str = "",
     ) -> AttendanceMarkResult:
         """Atomically record daily attendance (once per user per calendar day) + auth_log + outbox."""
         idem_key = f"att-{int(user_id)}-{attendance_date}"
@@ -483,21 +500,47 @@ class FaceDatabase:
                 (auth_log_id, attendance_id),
             )
 
-            payload = {
+            payload_cfg = self.config.api.payload
+            api_ts = _format_api_timestamp(marked_at, payload_cfg.timestamp_format)
+            context = {
                 "idempotency_key": idem_key,
                 "attendance_id": attendance_id,
                 "user_id": int(user_id),
+                "full_name": full_name,
                 "fullName": full_name,
                 "email": user_email,
                 "phone": user_phone,
                 "attendance_date": attendance_date,
                 "marked_at": marked_at,
+                "timestamp": api_ts,
                 "camera_id": camera_id,
                 "track_id": track_id,
                 "similarity": round(float(similarity), 4),
                 "source_type": source_type,
                 "status": "present",
+                "image_base64": image_base64,
+                "image_data_uri": (
+                    f"data:image/jpeg;base64,{image_base64}" if image_base64 else ""
+                ),
             }
+            if payload_cfg.fields:
+                payload: dict[str, object] = {}
+                for out_key, src_key in payload_cfg.fields.items():
+                    if not payload_cfg.include_image and src_key in (
+                        "image_base64",
+                        "image_data_uri",
+                    ):
+                        continue
+                    if src_key in context:
+                        payload[out_key] = context[src_key]
+                    elif isinstance(src_key, str) and src_key.startswith("literal:"):
+                        payload[out_key] = src_key[len("literal:") :]
+                    else:
+                        payload[out_key] = src_key
+            else:
+                payload = dict(context)
+            if payload_cfg.extra_fields:
+                payload.update(payload_cfg.extra_fields)
             out_cur = conn.execute(
                 """
                 INSERT INTO attendance_outbox (

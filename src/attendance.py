@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
+from pathlib import Path
 import signal
 import threading
 import time
@@ -50,6 +52,37 @@ def _fit_frame_max_dim(frame: np.ndarray, max_dim: int) -> np.ndarray:
         (max(64, int(round(w * scale))), max(64, int(round(h * scale)))),
         interpolation=cv2.INTER_AREA,
     )
+
+
+def _encode_face_jpeg_base64(
+    frame: np.ndarray,
+    bbox: np.ndarray,
+    thumbnail_path: Path | None = None,
+    jpeg_quality: int = 85,
+) -> str:
+    """Encode a padded face crop from `frame` (or fallback thumbnail) as raw JPEG base64."""
+    quality = max(10, min(100, int(jpeg_quality)))
+    if frame is not None and frame.size > 0 and bbox is not None and len(bbox) >= 4:
+        fh, fw = frame.shape[:2]
+        x, y, bw, bh = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+        pad_x = 0.15 * bw
+        pad_y = 0.15 * bh
+        x1 = max(0, int(round(x - pad_x)))
+        y1 = max(0, int(round(y - pad_y)))
+        x2 = min(fw, int(round(x + bw + pad_x)))
+        y2 = min(fh, int(round(y + bh + pad_y)))
+        if x2 > x1 and y2 > y1:
+            crop = frame[y1:y2, x1:x2]
+            ok, buf = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, quality])
+            if ok:
+                return base64.b64encode(buf.tobytes()).decode("ascii")
+
+    if thumbnail_path is not None and thumbnail_path.exists():
+        try:
+            return base64.b64encode(thumbnail_path.read_bytes()).decode("ascii")
+        except OSError:
+            pass
+    return ""
 
 
 @dataclass
@@ -381,6 +414,15 @@ class AttendanceSystem:
                         )
                     continue
 
+                image_b64 = ""
+                if self.config.api.payload.include_image:
+                    image_b64 = _encode_face_jpeg_base64(
+                        proc_frame,
+                        tr.bbox,
+                        thumbnail_path=user.thumbnail_path,
+                        jpeg_quality=self.config.api.payload.image_jpeg_quality,
+                    )
+
                 res = self.database.mark_daily_attendance(
                     user_id=user.id,
                     full_name=user.fullName,
@@ -395,6 +437,7 @@ class AttendanceSystem:
                     max_attempts=self.config.api.max_attempts,
                     user_email=user.email,
                     user_phone=user.phone,
+                    image_base64=image_b64,
                 )
                 tr.attendance_marked = True
                 self._marked_today.add(user.id)

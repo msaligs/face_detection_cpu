@@ -13,7 +13,7 @@ import unittest
 import numpy as np
 
 from src.api_outbox import APIOutboxWorker, DeliveryResponse
-from src.config import APIConfig, AppConfig, PathsConfig
+from src.config import APIConfig, APIPayloadConfig, AppConfig, PathsConfig
 from src.database import FaceDatabase
 
 
@@ -156,6 +156,79 @@ class TestAPIOutboxWorker(unittest.TestCase):
 
         self.assertEqual(self.db.get_outbox_summary()["delivered"], 1)
         self.assertEqual(received[0][0], idem_key)
+
+    def test_configurable_payload_and_custom_headers(self) -> None:
+        res = self.db.mark_daily_attendance(
+            user_id=self.user.id,
+            full_name=self.user.fullName,
+            attendance_date="2026-12-07",
+            marked_at="2026-12-07T09:15:00+05:30",
+            auth_time="09:15:00",
+            camera_id="cam-01",
+            similarity=0.80,
+            image_base64="/9j/testbase64",
+        )
+        self.assertTrue(res.created)
+
+        captured: list[tuple[dict[str, str], dict]] = []
+
+        def fake_sender(url, method, headers, body, timeout):
+            captured.append((headers, json.loads(body.decode("utf-8"))))
+            return DeliveryResponse(True, 200, False)
+
+        worker = APIOutboxWorker(
+            self.db,
+            APIConfig(
+                enabled=True,
+                endpoint_url="https://staging-api.rastaa.ai/api/external/hubs/attendance",
+                headers={
+                    "client-app-id": "app-123",
+                    "client-secret": "sec-456",
+                },
+            ),
+            sender=fake_sender,
+        )
+        self.assertEqual(worker.process_batch(), 1)
+        headers, body = captured[0]
+        self.assertEqual(headers["client-app-id"], "app-123")
+        self.assertEqual(headers["client-secret"], "sec-456")
+        self.assertEqual(
+            body,
+            {
+                "userId": self.user.id,
+                "timestamp": "2026-12-07T03:45:00Z",
+                "image": "/9j/testbase64",
+            },
+        )
+
+        # Custom field mapping with include_image=False and local timestamp
+        self.db.config.api.payload = APIPayloadConfig(
+            timestamp_format="local",
+            include_image=False,
+            fields={"employeeId": "user_id", "markedAt": "timestamp", "cam": "camera_id", "image": "image_base64"},
+            extra_fields={"source": "edge"},
+        )
+        self.db.mark_daily_attendance(
+            user_id=self.user.id,
+            full_name=self.user.fullName,
+            attendance_date="2026-12-08",
+            marked_at="2026-12-08T09:15:00+05:30",
+            auth_time="09:15:00",
+            camera_id="cam-01",
+            similarity=0.80,
+            image_base64="/9j/ignored",
+        )
+        self.assertEqual(worker.process_batch(), 1)
+        _, body2 = captured[1]
+        self.assertEqual(
+            body2,
+            {
+                "employeeId": self.user.id,
+                "markedAt": "2026-12-08T09:15:00+05:30",
+                "cam": "cam-01",
+                "source": "edge",
+            },
+        )
 
 
 if __name__ == "__main__":

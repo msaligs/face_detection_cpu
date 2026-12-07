@@ -130,6 +130,12 @@ class TestAttendanceSystem(unittest.TestCase):
         cfg = AppConfig.from_yaml(root / "config.yaml")
         self.assertEqual(cfg.camera.source, 0)
         self.assertFalse(cfg.camera.is_rtsp)
+        self.assertEqual(
+            cfg.api.endpoint_url,
+            "https://staging-api.rastaa.ai/api/external/hubs/attendance",
+        )
+        self.assertIn("client-app-id", cfg.api.headers)
+        self.assertEqual(cfg.api.payload.fields.get("userId"), "user_id")
 
         ex = AppConfig.from_yaml(root / "config.example.yaml")
         self.assertTrue(ex.camera.is_rtsp)
@@ -201,6 +207,17 @@ class TestAttendanceSystem(unittest.TestCase):
             self.assertEqual(len(out2.newly_marked), 1)
             new_user_id = out2.newly_registered[0].id
             self.assertEqual(len(db.list_users()), 1)
+
+            # Verify queued outbox payload contains userId, UTC timestamp, and JPEG base64 image
+            import json
+
+            outbox_items = db.claim_pending_outbox(now_epoch=time.time() + 1.0, limit=5)
+            self.assertEqual(len(outbox_items), 1)
+            payload = json.loads(outbox_items[0].payload_json)
+            self.assertEqual(payload["userId"], new_user_id)
+            self.assertEqual(payload["timestamp"], "2026-12-07T04:30:00Z")
+            self.assertTrue(payload["image"].startswith("/9j/"))
+            db.recover_inflight_outbox()
 
             # Frame 3: cached track -> 0 SFace calls, no duplicate attendance
             out3 = system.process_frame(frame, now_mono=3.0)

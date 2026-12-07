@@ -76,7 +76,7 @@ Edit `config.yaml` (or copy from `config.example.yaml`):
 - `roi`: Enable/disable and set normalized (`0.0..1.0`) or pixel (`x1, y1, x2, y2`) bounding area.
 - `recognition.architecture`: `"sface"` (default) or `"onnx"` / custom registered model; `auto_register_new_person`: `true`/`false`.
 - `schedule`: Set `enabled: true`, `timezone: "Asia/Kolkata"`, `operating_days`, `start_time`, `end_time`.
-- `api`: Set `enabled: true`, `endpoint_url`, `bearer_token`, `timeout_seconds`, retry backoff, and `max_attempts`.
+- `api`: Set `enabled: true`, `endpoint_url`, custom `headers` (e.g. `client-app-id`, `client-secret`), `bearer_token`, `timeout_seconds`, retry backoff, `max_attempts`, and `payload` (`timestamp_format`, `include_image`, `image_jpeg_quality`, `fields`, `extra_fields`) to shape the JSON request body.
 - `opencv.num_threads`: CPU threads for OpenCV DNN (e.g. `2` or `4`).
 
 ### 3. Run
