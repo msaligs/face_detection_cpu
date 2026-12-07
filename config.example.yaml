@@ -1,0 +1,82 @@
+# Automated Face Recognition Attendance Configuration Example
+# Copy to config.yaml and adjust for your RTSP camera / webcam, ROI, schedule, and API.
+
+paths:
+  data_dir: "./data"
+  yunet_model: "./models/face_detection_yunet_2023mar.onnx"
+  sface_model: "./models/face_recognition_sface_2021dec.onnx"
+
+camera:
+  camera_id: "cam-entrance-01"
+  rtsp_url: "rtsp://username:password@192.168.1.100:554/stream1"   # Empty -> uses webcam_index
+  webcam_index: 0
+  processing_fps: 1.0
+  transport: "tcp"            # "tcp" or "udp" for RTSP
+  reconnect_delay: 3.0
+  read_timeout_seconds: 5.0
+  max_inference_dim: 960
+  use_grab_skip: true         # Drain buffer with grab() and decode only at sample rate
+
+roi:
+  enabled: true
+  normalized: true            # true = [0.0..1.0] fractions; false = pixel coordinates
+  x1: 0.15
+  y1: 0.10
+  x2: 0.85
+  y2: 0.90
+  match_mode: "center"        # "center" or "overlap"
+  min_overlap: 0.50
+
+detection:
+  conf_threshold: 0.72
+  nms_threshold: 0.30
+  input_scale: 1.0
+
+tracking:
+  max_missed_frames: 3
+  iou_threshold: 0.15
+  max_centroid_distance: 2.2
+  velocity_damping: 0.6
+
+recognition:
+  architecture: "sface"       # Pluggable: "sface" (default) or "onnx" / custom
+  embedding_dim: 128
+  similarity_threshold: 0.38
+  strong_threshold: 0.48
+  margin_threshold: 0.02
+  confirm_hits: 2
+  confirm_window: 4
+  unknown_confirm_frames: 2   # Good-quality unknown frames before storing new person
+  unknown_retry_cooldown: 5.0
+  quality_improvement_margin: 0.15
+  auto_register_new_person: true
+
+quality:
+  min_face_size: 44
+  min_det_score: 0.72
+  min_sharpness: 25.0
+  min_brightness: 25.0
+  max_brightness: 235.0
+  check_pose: true
+
+schedule:
+  enabled: true
+  timezone: "Asia/Kolkata"
+  operating_days: ["mon", "tue", "wed", "thu", "fri", "sat"]
+  start_time: "08:30"
+  end_time: "19:30"
+  outside_hours_poll_seconds: 15.0
+
+api:
+  enabled: false              # Toggle ON/OFF; local SQLite attendance & outbox always run
+  endpoint_url: "http://127.0.0.1:9000/api/attendance"
+  timeout_seconds: 5.0
+  bearer_token: ""
+  poll_interval_seconds: 2.0
+  base_backoff_seconds: 2.0
+  max_backoff_seconds: 120.0
+  max_attempts: 10
+
+opencv:
+  num_threads: 4
+  use_opencl: false

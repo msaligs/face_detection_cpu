@@ -1,125 +1,249 @@
-"""Configuration settings for the local CPU-only face recognition application."""
+""" configuration loader """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-import os
+from dataclasses import dataclass, field, fields
 from pathlib import Path
+from typing import Any
+
+import cv2
+import yaml
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
-def _env_bool(name: str, default: bool) -> bool:
-    val = os.getenv(name)
-    if val is None:
-        return default
-    return val.strip().lower() in ("1", "true", "yes", "on")
+def _resolve_path(raw: str | Path, base_dir: Path) -> Path:
+    p = Path(raw)
+    return p if p.is_absolute() else (base_dir / p).resolve()
 
 
-def _normalize_origin(origin: str) -> str:
-    cleaned = origin.strip()
-    return "*" if cleaned == "*" else cleaned.rstrip("/")
-
-
-def _env_list(name: str, default: list[str]) -> list[str]:
-    val = os.getenv(name)
-    if val is None:
-        return [_normalize_origin(item) for item in default if item.strip()]
-    items = [_normalize_origin(item) for item in val.split(",") if item.strip()]
-    return items or [_normalize_origin(item) for item in default if item.strip()]
+def _merge(cls: type[Any], raw: dict[str, Any] | None) -> Any:
+    if not raw:
+        return cls()
+    valid = {f.name for f in fields(cls)}
+    return cls(**{k: v for k, v in raw.items() if k in valid})
 
 
 @dataclass
-class AppConfig:
-    """Central configuration for detection, recognition, enrollment, and tracking."""
-
-    base_dir: Path = PROJECT_ROOT
-    yunet_model_path: Path = field(
-        default_factory=lambda: PROJECT_ROOT / "models" / "face_detection_yunet_2023mar.onnx"
-    )
-    sface_model_path: Path = field(
-        default_factory=lambda: PROJECT_ROOT / "models" / "face_recognition_sface_2021dec.onnx"
-    )
-    data_dir: Path = field(
-        default_factory=lambda: Path(os.getenv("DATA_DIR", str(PROJECT_ROOT / "data")))
-    )
+class PathsConfig:
+    data_dir: Path = PROJECT_ROOT / "data"
+    yunet_model: Path = PROJECT_ROOT / "models" / "face_detection_yunet_2023mar.onnx"
+    sface_model: Path = PROJECT_ROOT / "models" / "face_recognition_sface_2021dec.onnx"
     db_path: Path | None = None
     embeddings_dir: Path | None = None
     thumbnails_dir: Path | None = None
 
-    # Security & feature flags
-    allow_delete: bool = field(default_factory=lambda: _env_bool("ALLOW_DELETE", False))
-    allowed_origins: list[str] = field(
-        default_factory=lambda: _env_list(
-            "ALLOWED_ORIGINS",
-            _env_list("CORS_ORIGINS", ["https://face-api-test.msaligs.workers.dev"]),
-        )
-    )
 
-    # Webcam / Frame geometry
-    camera_index: int = 0
-    frame_width: int = 640
-    frame_height: int = 480
+@dataclass
+class CameraConfig:
+    camera_id: str = "cam-01"
+    rtsp_url: str = ""
+    webcam_index: int = 0
+    processing_fps: float = 1.0
+    transport: str = "tcp"
+    reconnect_delay: float = 3.0
+    reconnect_max_delay: float = 30.0
+    read_timeout_seconds: float = 5.0
+    max_read_failures: int = 5
+    max_frame_age_seconds: float = 2.5
     max_inference_dim: int = 960
+    use_grab_skip: bool = True
 
-    # YuNet detection parameters
-    det_conf_threshold: float = 0.75
-    det_nms_threshold: float = 0.30
-    det_top_k: int = 5000
-    det_input_scale: float = 1.0  # 1.0 -> 640x480; <1.0 downscales for extra speed
+    @property
+    def source(self) -> str | int:
+        """Return RTSP URL if provided, otherwise fallback to local webcam index."""
+        url = (self.rtsp_url or "").strip()
+        return url if url else int(self.webcam_index)
 
-    # SFace recognition parameters (cosine similarity in [-1, 1])
+    @property
+    def is_rtsp(self) -> bool:
+        return bool((self.rtsp_url or "").strip())
+
+
+@dataclass
+class ROIConfig:
+    enabled: bool = False
+    normalized: bool = True
+    x1: float = 0.0
+    y1: float = 0.0
+    x2: float = 1.0
+    y2: float = 1.0
+    match_mode: str = "center"
+    min_overlap: float = 0.50
+
+
+@dataclass
+class DetectionConfig:
+    conf_threshold: float = 0.72
+    nms_threshold: float = 0.30
+    top_k: int = 5000
+    input_scale: float = 1.0
+
+
+@dataclass
+class TrackingConfig:
+    max_missed_frames: int = 3
+    iou_threshold: float = 0.15
+    max_centroid_distance: float = 2.2
+    iou_weight: float = 0.45
+    distance_weight: float = 0.55
+    velocity_damping: float = 0.6
+
+
+@dataclass
+class RecognitionConfig:
+    architecture: str = "sface"
+    model_path: Path | None = None
+    embedding_dim: int = 128
     similarity_threshold: float = 0.38
+    strong_threshold: float = 0.48
     margin_threshold: float = 0.02
     top_k_embeddings: int = 3
+    confirm_hits: int = 2
+    confirm_window: int = 4
+    unknown_confirm_frames: int = 2
+    unknown_retry_cooldown: float = 5.0
+    quality_improvement_margin: float = 0.15
+    reverify_interval_seconds: float = 0.0
+    auto_register_new_person: bool = True
 
-    # Enrollment quality & diversity parameters
-    enroll_min_face_size: int = 52
-    enroll_min_det_score: float = 0.80
-    enroll_min_sharpness: float = 35.0
-    enroll_min_brightness: float = 30.0
-    enroll_max_brightness: float = 230.0
-    enroll_max_samples: int = 15
-    enroll_min_samples: int = 3
-    enroll_diversity_cos_threshold: float = 0.95
-    webcam_enroll_seconds: float = 6.0
-    auth_record_seconds: float = 3.0
-    camera_record_fps: float = 20.0
-    video_enroll_target_fps: float = 4.0
 
-    # Tracking & scheduling parameters
-    detect_interval: int = 3
-    re_embed_interval: int = 6
-    track_max_missed: int = 6
-    iou_match_threshold: float = 0.25
+@dataclass
+class QualityConfig:
+    min_face_size: int = 44
+    min_det_score: float = 0.72
+    min_sharpness: float = 25.0
+    min_brightness: float = 25.0
+    max_brightness: float = 235.0
+    check_pose: bool = True
 
-    # Temporal stabilization parameters
-    stabilizer_window: int = 7
-    confirm_frames: int = 2
-    hysteresis_margin: float = 0.04
+
+@dataclass
+class ScheduleConfig:
+    enabled: bool = False
+    timezone: str = "Asia/Kolkata"
+    operating_days: list[str] = field(
+        default_factory=lambda: ["mon", "tue", "wed", "thu", "fri", "sat"]
+    )
+    start_time: str = "08:30"
+    end_time: str = "19:30"
+    outside_hours_poll_seconds: float = 15.0
+
+
+@dataclass
+class APIConfig:
+    enabled: bool = False
+    endpoint_url: str = ""
+    method: str = "POST"
+    timeout_seconds: float = 5.0
+    bearer_token: str = ""
+    headers: dict[str, str] = field(default_factory=dict)
+    idempotency_header: str = "Idempotency-Key"
+    poll_interval_seconds: float = 2.0
+    base_backoff_seconds: float = 2.0
+    max_backoff_seconds: float = 120.0
+    max_attempts: int = 10
+    batch_size: int = 10
+
+
+@dataclass
+class OpenCVConfig:
+    num_threads: int = 4
+    use_opencl: bool = False
+
+
+@dataclass
+class AppConfig:
+    """Single source of truth for all application settings."""
+
+    paths: PathsConfig = field(default_factory=PathsConfig)
+    camera: CameraConfig = field(default_factory=CameraConfig)
+    roi: ROIConfig = field(default_factory=ROIConfig)
+    detection: DetectionConfig = field(default_factory=DetectionConfig)
+    tracking: TrackingConfig = field(default_factory=TrackingConfig)
+    recognition: RecognitionConfig = field(default_factory=RecognitionConfig)
+    quality: QualityConfig = field(default_factory=QualityConfig)
+    schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
+    api: APIConfig = field(default_factory=APIConfig)
+    opencv: OpenCVConfig = field(default_factory=OpenCVConfig)
 
     def __post_init__(self) -> None:
-        self.allowed_origins = [
-            _normalize_origin(o) for o in self.allowed_origins if o and o.strip()
-        ]
-        self.data_dir = Path(self.data_dir)
-        if self.db_path is None:
-            self.db_path = self.data_dir / "face_db.sqlite"
+        self.paths.data_dir = Path(self.paths.data_dir)
+        self.paths.yunet_model = Path(self.paths.yunet_model)
+        self.paths.sface_model = Path(self.paths.sface_model)
+
+        if self.paths.db_path is None:
+            self.paths.db_path = self.paths.data_dir / "face_db.sqlite"
         else:
-            self.db_path = Path(self.db_path)
-        if self.embeddings_dir is None:
-            self.embeddings_dir = self.data_dir / "embeddings"
+            self.paths.db_path = Path(self.paths.db_path)
+
+        if self.paths.embeddings_dir is None:
+            self.paths.embeddings_dir = self.paths.data_dir / "embeddings"
         else:
-            self.embeddings_dir = Path(self.embeddings_dir)
-        if self.thumbnails_dir is None:
-            self.thumbnails_dir = self.data_dir / "thumbnails"
+            self.paths.embeddings_dir = Path(self.paths.embeddings_dir)
+
+        if self.paths.thumbnails_dir is None:
+            self.paths.thumbnails_dir = self.paths.data_dir / "thumbnails"
         else:
-            self.thumbnails_dir = Path(self.thumbnails_dir)
+            self.paths.thumbnails_dir = Path(self.paths.thumbnails_dir)
+
+        if self.recognition.model_path is None:
+            self.recognition.model_path = self.paths.sface_model
+        else:
+            self.recognition.model_path = Path(self.recognition.model_path)
 
     def ensure_dirs(self) -> None:
-        """Create local storage directories if they do not exist."""
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        assert self.embeddings_dir is not None and self.thumbnails_dir is not None
-        self.embeddings_dir.mkdir(parents=True, exist_ok=True)
-        self.thumbnails_dir.mkdir(parents=True, exist_ok=True)
+        self.paths.data_dir.mkdir(parents=True, exist_ok=True)
+        assert self.paths.embeddings_dir is not None and self.paths.thumbnails_dir is not None
+        self.paths.embeddings_dir.mkdir(parents=True, exist_ok=True)
+        self.paths.thumbnails_dir.mkdir(parents=True, exist_ok=True)
+
+    def apply_opencv_threading(self) -> None:
+        try:
+            cv2.ocl.setUseOpenCL(bool(self.opencv.use_opencl))
+        except Exception:
+            pass
+        if self.opencv.num_threads > 0:
+            cv2.setNumThreads(int(self.opencv.num_threads))
+
+    @classmethod
+    def from_yaml(cls, path: str | Path = "config.yaml") -> "AppConfig":
+        cfg_path = Path(path).resolve()
+        if not cfg_path.exists():
+            raise FileNotFoundError(f"Configuration file not found: {cfg_path}")
+
+        with cfg_path.open("r", encoding="utf-8") as fh:
+            raw = yaml.safe_load(fh) or {}
+
+        if not isinstance(raw, dict):
+            raise ValueError(f"YAML root must be a mapping: {cfg_path}")
+
+        base_dir = cfg_path.parent
+        paths_cfg = _merge(PathsConfig, raw.get("paths"))
+        paths_cfg.data_dir = _resolve_path(paths_cfg.data_dir, base_dir)
+        paths_cfg.yunet_model = _resolve_path(paths_cfg.yunet_model, base_dir)
+        paths_cfg.sface_model = _resolve_path(paths_cfg.sface_model, base_dir)
+        if paths_cfg.db_path is not None:
+            paths_cfg.db_path = _resolve_path(paths_cfg.db_path, base_dir)
+        if paths_cfg.embeddings_dir is not None:
+            paths_cfg.embeddings_dir = _resolve_path(paths_cfg.embeddings_dir, base_dir)
+        if paths_cfg.thumbnails_dir is not None:
+            paths_cfg.thumbnails_dir = _resolve_path(paths_cfg.thumbnails_dir, base_dir)
+
+        rec_cfg = _merge(RecognitionConfig, raw.get("recognition"))
+        if rec_cfg.model_path is not None:
+            rec_cfg.model_path = _resolve_path(rec_cfg.model_path, base_dir)
+
+        return cls(
+            paths=paths_cfg,
+            camera=_merge(CameraConfig, raw.get("camera")),
+            roi=_merge(ROIConfig, raw.get("roi")),
+            detection=_merge(DetectionConfig, raw.get("detection")),
+            tracking=_merge(TrackingConfig, raw.get("tracking")),
+            recognition=rec_cfg,
+            quality=_merge(QualityConfig, raw.get("quality")),
+            schedule=_merge(ScheduleConfig, raw.get("schedule")),
+            api=_merge(APIConfig, raw.get("api")),
+            opencv=_merge(OpenCVConfig, raw.get("opencv")),
+        )

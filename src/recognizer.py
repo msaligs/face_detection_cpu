@@ -1,12 +1,27 @@
-"""CPU-only SFace face alignment, embedding extraction, and cosine similarity matching."""
+"""CPU-only pluggable face recognition, alignment, and cosine similarity matching."""
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Callable
 
 import cv2
 import numpy as np
+
+
+# Standard 112x112 5-point reference landmarks (ArcFace / SFace canonical alignment)
+_ARCFACE_REF_112 = np.array(
+    [
+        [38.2946, 51.6963],
+        [73.5318, 51.5014],
+        [56.0252, 71.7366],
+        [41.5493, 92.3655],
+        [70.7299, 92.2041],
+    ],
+    dtype=np.float32,
+)
 
 
 @dataclass(slots=True)
@@ -20,8 +35,34 @@ class MatchResult:
     is_known: bool
 
 
-class SFaceRecognizer:
+class BaseFaceRecognizer(ABC):
+    """Abstract base interface so recognition models/architectures are swappable."""
+
+    architecture_name: str = "base"
+    embedding_dim: int = 128
+
+    @abstractmethod
+    def align_crop(self, frame: np.ndarray, raw_face_row: np.ndarray) -> np.ndarray:
+        """Align and crop a face patch suitable for the model."""
+
+    @abstractmethod
+    def extract_embedding_from_aligned(self, aligned_face: np.ndarray) -> np.ndarray:
+        """Compute L2-normalized float32 embedding from an aligned face patch."""
+
+    def extract_embedding(
+        self, frame: np.ndarray, raw_face_row: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Align face and extract its L2-normalized embedding."""
+        aligned = self.align_crop(frame, raw_face_row)
+        embedding = self.extract_embedding_from_aligned(aligned)
+        return aligned, embedding
+
+
+class SFaceRecognizer(BaseFaceRecognizer):
     """Wrapper around cv2.FaceRecognizerSF forced to CPU execution."""
+
+    architecture_name: str = "sface"
+    embedding_dim: int = 128
 
     def __init__(self, model_path: str | Path) -> None:
         self.model_path = Path(model_path)
@@ -47,22 +88,126 @@ class SFaceRecognizer:
             feat /= norm
         return feat
 
-    def extract_embedding(
-        self, frame: np.ndarray, raw_face_row: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Align face and extract its L2-normalized 128-D embedding."""
-        aligned = self.align_crop(frame, raw_face_row)
-        embedding = self.extract_embedding_from_aligned(aligned)
-        return aligned, embedding
+
+class ONNXEmbeddingRecognizer(BaseFaceRecognizer):
+    """Generic CPU-only ONNX face embedding recognizer (e.g. ArcFace/MobileFaceNet).
+
+    Allows swapping the recognition model/architecture via config without changing
+    tracking, attendance, or matching code.
+    """
+
+    architecture_name: str = "onnx"
+
+    def __init__(
+        self,
+        model_path: str | Path,
+        embedding_dim: int = 512,
+        input_size: tuple[int, int] = (112, 112),
+        mean: tuple[float, float, float] = (127.5, 127.5, 127.5),
+        scale: float = 1.0 / 128.0,
+        swap_rb: bool = True,
+    ) -> None:
+        self.model_path = Path(model_path)
+        if not self.model_path.exists():
+            raise FileNotFoundError(f"ONNX recognition model not found: {self.model_path}")
+        self.embedding_dim = int(embedding_dim)
+        self.input_size = (int(input_size[0]), int(input_size[1]))
+        self.mean = mean
+        self.scale = float(scale)
+        self.swap_rb = bool(swap_rb)
+
+        self._net = cv2.dnn.readNetFromONNX(str(self.model_path))
+        self._net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+        self._net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+
+    def align_crop(self, frame: np.ndarray, raw_face_row: np.ndarray) -> np.ndarray:
+        """Align face using 5 YuNet landmarks to canonical 112x112 coordinates."""
+        landmarks = np.asarray(raw_face_row[4:14], dtype=np.float32).reshape(5, 2)
+        ref = _ARCFACE_REF_112
+        if self.input_size != (112, 112):
+            sx = self.input_size[0] / 112.0
+            sy = self.input_size[1] / 112.0
+            ref = ref * np.array([[sx, sy]], dtype=np.float32)
+        mat, _ = cv2.estimateAffinePartial2D(landmarks, ref, method=cv2.LMEDS)
+        if mat is None:
+            x, y, w, h = [int(round(v)) for v in raw_face_row[0:4]]
+            fh, fw = frame.shape[:2]
+            crop = frame[max(0, y) : min(fh, y + max(1, h)), max(0, x) : min(fw, x + max(1, w))]
+            if crop.size == 0:
+                return np.zeros((self.input_size[1], self.input_size[0], 3), dtype=np.uint8)
+            return cv2.resize(crop, self.input_size, interpolation=cv2.INTER_LINEAR)
+        return cv2.warpAffine(
+            frame,
+            mat,
+            self.input_size,
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REFLECT_101,
+        )
+
+    def extract_embedding_from_aligned(self, aligned_face: np.ndarray) -> np.ndarray:
+        blob = cv2.dnn.blobFromImage(
+            aligned_face,
+            scalefactor=self.scale,
+            size=self.input_size,
+            mean=self.mean,
+            swapRB=self.swap_rb,
+            crop=False,
+        )
+        self._net.setInput(blob)
+        feat = self._net.forward().reshape(-1).astype(np.float32)
+        norm = float(np.linalg.norm(feat))
+        if norm > 1e-12:
+            feat /= norm
+        return feat
+
+
+RecognizerFactory = Callable[..., BaseFaceRecognizer]
+RECOGNIZER_REGISTRY: dict[str, RecognizerFactory] = {
+    "sface": lambda model_path, **kwargs: SFaceRecognizer(model_path=model_path),
+    "onnx": lambda model_path, **kwargs: ONNXEmbeddingRecognizer(
+        model_path=model_path,
+        embedding_dim=int(kwargs.get("embedding_dim", 512)),
+    ),
+    "arcface_onnx": lambda model_path, **kwargs: ONNXEmbeddingRecognizer(
+        model_path=model_path,
+        embedding_dim=int(kwargs.get("embedding_dim", 512)),
+    ),
+}
+
+
+def register_recognizer(architecture: str, factory: RecognizerFactory) -> None:
+    """Register a custom face recognition architecture by name."""
+    RECOGNIZER_REGISTRY[architecture.strip().lower()] = factory
+
+
+def create_recognizer(
+    architecture: str,
+    model_path: str | Path,
+    **kwargs: Any,
+) -> BaseFaceRecognizer:
+    """Instantiate a configured face recognizer architecture."""
+    key = (architecture or "sface").strip().lower()
+    factory = RECOGNIZER_REGISTRY.get(key)
+    if factory is None:
+        supported = ", ".join(sorted(RECOGNIZER_REGISTRY))
+        raise ValueError(
+            f"Unsupported recognition architecture '{architecture}'. Supported: {supported}"
+        )
+    return factory(model_path=model_path, **kwargs)
 
 
 class GalleryMatcher:
     """Vectorized cosine-similarity matcher over locally stored identity embeddings."""
 
-    def __init__(self, gallery: dict[str, np.ndarray] | None = None) -> None:
+    def __init__(
+        self,
+        gallery: dict[str, np.ndarray] | None = None,
+        embedding_dim: int = 128,
+    ) -> None:
         self._names: list[str] = []
         self._slices: list[tuple[int, int]] = []
-        self._matrix: np.ndarray = np.empty((0, 128), dtype=np.float32)
+        self._embedding_dim = int(embedding_dim)
+        self._matrix: np.ndarray = np.empty((0, self._embedding_dim), dtype=np.float32)
         self.update_gallery(gallery or {})
 
     @property
@@ -73,12 +218,17 @@ class GalleryMatcher:
     def embedding_count(self) -> int:
         return int(self._matrix.shape[0])
 
+    @property
+    def embedding_dim(self) -> int:
+        return self._embedding_dim
+
     def update_gallery(self, gallery: dict[str, np.ndarray]) -> None:
-        """Rebuild contiguous normalized embedding matrix from {name: (N, 128)} dict."""
+        """Rebuild contiguous normalized embedding matrix from {name: (N, D)} dict."""
         names: list[str] = []
         slices: list[tuple[int, int]] = []
         blocks: list[np.ndarray] = []
         offset = 0
+        detected_dim = self._embedding_dim
 
         for name, embs in gallery.items():
             if embs is None or len(embs) == 0:
@@ -86,6 +236,9 @@ class GalleryMatcher:
             arr = np.asarray(embs, dtype=np.float32)
             if arr.ndim == 1:
                 arr = arr.reshape(1, -1)
+            if arr.shape[0] == 0:
+                continue
+            detected_dim = int(arr.shape[1])
             norms = np.linalg.norm(arr, axis=1, keepdims=True)
             norms = np.maximum(norms, 1e-12)
             arr = arr / norms
@@ -97,10 +250,11 @@ class GalleryMatcher:
 
         self._names = names
         self._slices = slices
+        self._embedding_dim = detected_dim
         self._matrix = (
             np.ascontiguousarray(np.vstack(blocks), dtype=np.float32)
             if blocks
-            else np.empty((0, 128), dtype=np.float32)
+            else np.empty((0, self._embedding_dim), dtype=np.float32)
         )
 
     def match(
@@ -110,7 +264,7 @@ class GalleryMatcher:
         top_k: int = 3,
         margin: float = 0.02,
     ) -> MatchResult:
-        """Match a normalized 128-D probe embedding against all enrolled identities."""
+        """Match a normalized probe embedding against all enrolled identities."""
         if self._matrix.shape[0] == 0:
             return MatchResult(
                 name="UNKNOWN",
@@ -121,6 +275,10 @@ class GalleryMatcher:
             )
 
         probe = np.asarray(embedding, dtype=np.float32).reshape(-1)
+        if probe.shape[0] != self._matrix.shape[1]:
+            raise ValueError(
+                f"Embedding dimension mismatch: probe={probe.shape[0]} vs gallery={self._matrix.shape[1]}"
+            )
         norm = float(np.linalg.norm(probe))
         if norm > 1e-12:
             probe = probe / norm

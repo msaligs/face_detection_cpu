@@ -1,152 +1,224 @@
-"""Headless OpenCV camera capture helper for short video recording."""
+"""Dedicated RTSP / webcam frame reader with 1-slot latest-frame buffer and auto-reconnect."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
-import tempfile
+import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 
 import cv2
+import numpy as np
 
-from src.config import AppConfig
+from src.config import CameraConfig
+from src.logger import logger
+
+
+log = logger["info"]
 
 
 @dataclass(slots=True)
-class CameraRecordingResult:
-    """Outcome of a headless webcam recording session."""
+class FramePacket:
+    """Single captured frame stored in the latest-frame buffer."""
 
-    success: bool
-    video_path: Path | None
-    frames_captured: int
-    elapsed_seconds: float
-    message: str
+    frame: np.ndarray
+    seq_id: int
+    captured_mono: float
 
 
-def record_camera_clip(
-    config: AppConfig,
-    duration_seconds: float,
-    camera_index: int | None = None,
-    output_path: str | Path | None = None,
-    cancel_check: Callable[[], bool] | None = None,
-    capture_factory: Callable[[int], cv2.VideoCapture] | None = None,
-) -> CameraRecordingResult:
-    """Open webcam headlessly, record for `duration_seconds`, and release camera."""
-    t0 = time.perf_counter()
-    cam_idx = config.camera_index if camera_index is None else int(camera_index)
-    duration = max(0.5, float(duration_seconds))
-
-    cap = capture_factory(cam_idx) if capture_factory else cv2.VideoCapture(cam_idx)
-    if not cap.isOpened():
-        return CameraRecordingResult(
-            success=False,
-            video_path=None,
-            frames_captured=0,
-            elapsed_seconds=time.perf_counter() - t0,
-            message=f"Cannot open camera device index {cam_idx}.",
-        )
-
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, config.frame_width)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, config.frame_height)
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-
-    if output_path is None:
-        tmp = tempfile.NamedTemporaryFile(
-            prefix="cam_record_", suffix=".mp4", delete=False
-        )
-        out_path = Path(tmp.name)
-        tmp.close()
+def _open_cv_capture(source: str | int, transport: str) -> cv2.VideoCapture:
+    if isinstance(source, str) and source.lower().startswith("rtsp://"):
+        # Note: FFmpeg RTSP transport is best configured on URL or OpenCV backend
+        cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
     else:
-        out_path = Path(output_path)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-
-    writer: cv2.VideoWriter | None = None
-    frames_captured = 0
-    record_start: float | None = None
-    warmup_deadline = t0 + max(5.0, duration + 2.0)
-    target_fps = float(config.camera_record_fps)
-    frame_interval = 1.0 / max(1.0, target_fps)
-    next_write_t = 0.0
-
+        cap = cv2.VideoCapture(source)
     try:
-        while True:
-            if cancel_check and cancel_check():
-                if writer is not None:
-                    writer.release()
-                    writer = None
-                out_path.unlink(missing_ok=True)
-                return CameraRecordingResult(
-                    success=False,
-                    video_path=None,
-                    frames_captured=frames_captured,
-                    elapsed_seconds=time.perf_counter() - t0,
-                    message="Camera recording cancelled.",
-                )
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    except Exception:
+        pass
+    return cap
 
-            now = time.perf_counter()
-            if record_start is not None and (now - record_start) >= duration:
-                break
-            if record_start is None and now >= warmup_deadline:
-                break
 
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                time.sleep(0.01)
-                continue
+class VideoStreamReader:
+    """Reads RTSP stream (or webcam fallback) on a dedicated thread with zero backlog."""
 
-            if record_start is None:
-                record_start = time.perf_counter()
+    def __init__(
+        self,
+        config: CameraConfig,
+        capture_factory: Callable[[str | int], Any] | None = None,
+    ) -> None:
+        self.config = config
+        self._capture_factory = capture_factory
 
-            h, w = frame.shape[:2]
-            if writer is None:
-                reported_fps = float(
-                    cap.get(cv2.CAP_PROP_FPS) or config.camera_record_fps
-                )
-                if 1.0 < reported_fps <= 30.0:
-                    target_fps = reported_fps
-                else:
-                    target_fps = float(config.camera_record_fps)
-                frame_interval = 1.0 / max(1.0, target_fps)
-                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-                writer = cv2.VideoWriter(str(out_path), fourcc, target_fps, (w, h))
-                if not writer.isOpened():
-                    return CameraRecordingResult(
-                        success=False,
-                        video_path=None,
-                        frames_captured=0,
-                        elapsed_seconds=time.perf_counter() - t0,
-                        message=f"Failed to initialize video writer at {out_path}.",
-                    )
-                next_write_t = time.perf_counter()
+        self._lock = threading.Lock()
+        self._latest: FramePacket | None = None
+        self._seq_id = 0
 
-            now_write = time.perf_counter()
-            if now_write >= next_write_t:
-                writer.write(frame)
-                frames_captured += 1
-                next_write_t = now_write + frame_interval
-            else:
-                time.sleep(min(0.005, next_write_t - now_write))
-    finally:
-        if writer is not None:
-            writer.release()
-        cap.release()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
 
-    elapsed = time.perf_counter() - t0
-    if frames_captured == 0:
-        out_path.unlink(missing_ok=True)
-        return CameraRecordingResult(
-            success=False,
-            video_path=None,
-            frames_captured=0,
-            elapsed_seconds=elapsed,
-            message=f"Camera index {cam_idx} opened, but captured 0 frames.",
+        self._connected = False
+        self._reconnect_count = 0
+        self._last_error: str | None = None
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def is_connected(self) -> bool:
+        return self._connected
+
+    @property
+    def reconnect_count(self) -> int:
+        return self._reconnect_count
+
+    @property
+    def last_error(self) -> str | None:
+        return self._last_error
+
+    def start(self) -> None:
+        if self.is_running:
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            name=f"camera-reader-{self.config.camera_id}",
+            daemon=True,
         )
+        self._thread.start()
+        mode = "RTSP" if self.config.is_rtsp else f"Webcam({self.config.webcam_index})"
+        log.info(f"[CAMERA] Reader started | camera={self.config.camera_id} mode={mode}")
 
-    return CameraRecordingResult(
-        success=True,
-        video_path=out_path,
-        frames_captured=frames_captured,
-        elapsed_seconds=elapsed,
-        message=f"Recorded {frames_captured} frames in {elapsed:.2f}s.",
-    )
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+        self._thread = None
+        self._connected = False
+        with self._lock:
+            self._latest = None
+        log.info(f"[CAMERA] Reader stopped | camera={self.config.camera_id}")
+
+    def get_latest_frame(self, last_seq_id: int = 0) -> FramePacket | None:
+        """Return newest frame if unseen (`seq_id > last_seq_id`) and within max_frame_age."""
+        with self._lock:
+            pkt = self._latest
+        if pkt is None or pkt.seq_id <= last_seq_id:
+            return None
+        age_limit = float(self.config.max_frame_age_seconds)
+        if age_limit > 0 and (time.monotonic() - pkt.captured_mono) > age_limit:
+            return None
+        return pkt
+
+    def _open_capture(self) -> Any:
+        source = self.config.source
+        if self._capture_factory is not None:
+            return self._capture_factory(source)
+        return _open_cv_capture(source, self.config.transport)
+
+    def _publish(self, frame: np.ndarray) -> None:
+        now_mono = time.monotonic()
+        with self._lock:
+            self._seq_id += 1
+            self._latest = FramePacket(
+                frame=frame, seq_id=self._seq_id, captured_mono=now_mono
+            )
+
+    def _run_loop(self) -> None:
+        backoff = max(0.2, float(self.config.reconnect_delay))
+        max_backoff = max(backoff, float(self.config.reconnect_max_delay))
+        max_failures = max(1, int(self.config.max_read_failures))
+        read_timeout = max(0.5, float(self.config.read_timeout_seconds))
+
+        proc_fps = max(0.1, float(self.config.processing_fps))
+        decode_interval = (
+            min(0.5, 0.5 / proc_fps)
+            if (self.config.use_grab_skip and self.config.is_rtsp)
+            else 0.0
+        )
+        opened_once = False
+
+        while not self._stop_event.is_set():
+            cap = None
+            try:
+                cap = self._open_capture()
+                if cap is None or not cap.isOpened():
+                    raise ConnectionError(f"Cannot open video source: {self.config.source}")
+
+                self._connected = True
+                self._last_error = None
+                if opened_once:
+                    self._reconnect_count += 1
+                    log.info(
+                        f"[CAMERA] Reconnected | camera={self.config.camera_id} total_reconnects={self._reconnect_count}"
+                    )
+                else:
+                    opened_once = True
+                    log.info(f"[CAMERA] Connected | camera={self.config.camera_id} source={self.config.source}")
+
+                backoff = max(0.2, float(self.config.reconnect_delay))
+                failures = 0
+                last_ok_mono = time.monotonic()
+                last_decode_mono = 0.0
+                use_grab = bool(
+                    decode_interval > 0 and hasattr(cap, "grab") and hasattr(cap, "retrieve")
+                )
+
+                while not self._stop_event.is_set():
+                    now_mono = time.monotonic()
+                    if (now_mono - last_ok_mono) > read_timeout:
+                        raise TimeoutError(f"No valid frames for {read_timeout:.1f}s")
+
+                    if use_grab:
+                        if not cap.grab():
+                            failures += 1
+                            if failures >= max_failures:
+                                raise ConnectionError(f"grab() failed {failures} times")
+                            self._stop_event.wait(0.02)
+                            continue
+                        if (now_mono - last_decode_mono) >= decode_interval:
+                            ok, frame = cap.retrieve()
+                            if not ok or frame is None or frame.size == 0:
+                                failures += 1
+                                if failures >= max_failures:
+                                    raise ConnectionError("retrieve() failed repeatedly")
+                                self._stop_event.wait(0.01)
+                                continue
+                            last_decode_mono = now_mono
+                            last_ok_mono = now_mono
+                            failures = 0
+                            self._publish(frame)
+                        else:
+                            last_ok_mono = now_mono
+                            failures = 0
+                    else:
+                        ok, frame = cap.read()
+                        if not ok or frame is None or frame.size == 0:
+                            failures += 1
+                            if failures >= max_failures:
+                                raise ConnectionError(f"read() failed {failures} times")
+                            self._stop_event.wait(0.02)
+                            continue
+                        last_ok_mono = now_mono
+                        failures = 0
+                        self._publish(frame)
+
+            except Exception as exc:
+                self._connected = False
+                self._last_error = str(exc)
+                log.warning(
+                    f"[CAMERA] Disconnected | camera={self.config.camera_id} reason=\"{exc}\" retry_in={backoff:.1f}s"
+                )
+            finally:
+                self._connected = False
+                if cap is not None:
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+
+            if self._stop_event.is_set():
+                break
+            self._stop_event.wait(backoff)
+            backoff = min(max_backoff, backoff * 2.0)

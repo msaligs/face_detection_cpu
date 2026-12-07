@@ -1,16 +1,27 @@
-"""Multi-face Lucas-Kanade optical-flow tracker and Hungarian IoU detector matcher."""
+"""Lightweight centroid + IoU tracker and recognition state machine for 1 FPS attendance."""
 
 from __future__ import annotations
 
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
+from enum import Enum
+import math
 
-import cv2
 import numpy as np
-from scipy.optimize import linear_sum_assignment
 
+from src.config import QualityConfig, RecognitionConfig, TrackingConfig
 from src.detector import DetectedFace
-from src.recognizer import MatchResult
-from src.stabilizer import IdentityStabilizer
+from src.quality import QualityReport, assess_face_quality
+from src.recognizer import BaseFaceRecognizer, GalleryMatcher, MatchResult
+
+
+class TrackState(str, Enum):
+    """Recognition lifecycle state for a tracked person."""
+
+    NEW = "NEW"
+    UNCERTAIN = "UNCERTAIN"
+    CONFIRMED = "CONFIRMED"
+    UNKNOWN_COOLDOWN = "UNKNOWN_COOLDOWN"
 
 
 def compute_iou_matrix(boxes_a: np.ndarray, boxes_b: np.ndarray) -> np.ndarray:
@@ -28,84 +39,116 @@ def compute_iou_matrix(boxes_a: np.ndarray, boxes_b: np.ndarray) -> np.ndarray:
     bx2 = bx1 + boxes_b[:, 2:3].T
     by2 = by1 + boxes_b[:, 3:4].T
 
-    ix1 = np.maximum(ax1, bx1)
-    iy1 = np.maximum(ay1, by1)
-    ix2 = np.minimum(ax2, bx2)
-    iy2 = np.minimum(ay2, by2)
-
-    inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
+    inter = np.maximum(0.0, np.minimum(ax2, bx2) - np.maximum(ax1, bx1)) * np.maximum(
+        0.0, np.minimum(ay2, by2) - np.maximum(ay1, by1)
+    )
     area_a = np.maximum(1.0, boxes_a[:, 2:3] * boxes_a[:, 3:4])
     area_b = np.maximum(1.0, boxes_b[:, 2:3] * boxes_b[:, 3:4]).T
     union = area_a + area_b - inter
     return (inter / np.maximum(union, 1e-6)).astype(np.float32)
 
 
-def _sample_track_points(bbox: np.ndarray, landmarks: np.ndarray) -> np.ndarray:
-    """Build 14 tracking points (5 landmarks + 3x3 interior grid) in shape (14, 2)."""
-    x, y, w, h = bbox
-    xs = np.linspace(x + 0.2 * w, x + 0.8 * w, 3, dtype=np.float32)
-    ys = np.linspace(y + 0.2 * h, y + 0.8 * h, 3, dtype=np.float32)
-    grid = np.array([[gx, gy] for gy in ys for gx in xs], dtype=np.float32)
-    return np.vstack([landmarks.astype(np.float32), grid])
+def _solve_assignment(cost: np.ndarray) -> tuple[list[int], list[int]]:
+    """Assign rows to cols minimizing total cost."""
+    n_rows, n_cols = cost.shape
+    if n_rows == 0 or n_cols == 0:
+        return [], []
+
+    try:
+        from scipy.optimize import linear_sum_assignment
+
+        r_ind, c_ind = linear_sum_assignment(cost)
+        return r_ind.tolist(), c_ind.tolist()
+    except ImportError:
+        pass
+
+    if max(n_rows, n_cols) <= 8:
+        best_cost = float("inf")
+        best_pairs: list[tuple[int, int]] = []
+        used_cols: set[int] = set()
+        k = min(n_rows, n_cols)
+
+        def dfs(r: int, chosen: list[tuple[int, int]], acc: float) -> None:
+            nonlocal best_cost, best_pairs
+            if acc >= best_cost:
+                return
+            if len(chosen) == k:
+                best_cost = acc
+                best_pairs = list(chosen)
+                return
+            if r >= n_rows:
+                return
+            for c in range(n_cols):
+                if c not in used_cols:
+                    used_cols.add(c)
+                    chosen.append((r, c))
+                    dfs(r + 1, chosen, acc + float(cost[r, c]))
+                    chosen.pop()
+                    used_cols.remove(c)
+            if (n_rows - r - 1) >= (k - len(chosen)):
+                dfs(r + 1, chosen, acc)
+
+        dfs(0, [], 0.0)
+        return [p[0] for p in best_pairs], [p[1] for p in best_pairs]
+
+    pairs = sorted(
+        ((r, c, float(cost[r, c])) for r in range(n_rows) for c in range(n_cols)),
+        key=lambda item: item[2],
+    )
+    used_r: set[int] = set()
+    used_c: set[int] = set()
+    out_r: list[int] = []
+    out_c: list[int] = []
+    for r, c, _ in pairs:
+        if r not in used_r and c not in used_c:
+            used_r.add(r)
+            used_c.add(c)
+            out_r.append(r)
+            out_c.append(c)
+    return out_r, out_c
+
+
+def _bbox_centroid(bbox: np.ndarray) -> tuple[float, float]:
+    return (float(bbox[0] + 0.5 * bbox[2]), float(bbox[1] + 0.5 * bbox[3]))
 
 
 @dataclass
 class FaceTrack:
-    """State for a single tracked face across detection and tracking frames."""
+    """State of a single tracked face across sampled frames."""
 
     track_id: int
-    bbox: np.ndarray  # [x, y, w, h] float32
-    landmarks: np.ndarray  # (5, 2) float32
+    bbox: np.ndarray
+    centroid: tuple[float, float]
+    landmarks: np.ndarray
     det_score: float
-    raw_row: np.ndarray  # (15,) float32
-    points: np.ndarray  # (14, 2) float32
-    stabilizer: IdentityStabilizer
-    missed_detections: int = 0
-    frames_since_embed: int = 999
-    last_embed_box_size: float = 0.0
-    last_match: MatchResult | None = None
-    confirmed_name: str = "UNKNOWN"
+    raw_row: np.ndarray
+    last_seen_ts: float
+    velocity: tuple[float, float] = (0.0, 0.0)
+    age_frames: int = 1
+    hits: int = 1
+    missed_frames: int = 0
+    matched_current_frame: bool = True
+
+    # Recognition state machine fields
+    state: TrackState = TrackState.NEW
+    confirmed_gallery_key: str | None = None
     confirmed_similarity: float = 0.0
-    is_known: bool = False
-    _velocity: np.ndarray = field(default_factory=lambda: np.zeros(2, dtype=np.float32))
-
-    def needs_embedding(self, re_embed_interval: int) -> bool:
-        """Decide whether SFace embedding extraction is needed for this track now."""
-        if self.last_match is None:
-            return True
-        # Always re-check UNKNOWN tracks on detection frames so new/turning faces resolve fast
-        if not self.is_known:
-            return True
-        if self.frames_since_embed >= re_embed_interval:
-            return True
-        cur_size = float(min(self.bbox[2], self.bbox[3]))
-        if self.last_embed_box_size > 1.0:
-            rel_change = abs(cur_size - self.last_embed_box_size) / self.last_embed_box_size
-            if rel_change > 0.20:
-                return True
-        return False
+    last_recognition_ts: float = 0.0
+    last_quality_score: float = 0.0
+    candidate_history: deque[tuple[str, float, bool]] = field(default_factory=deque)
+    uncertain_attempts: int = 0
+    unknown_attempts: int = 0
+    unknown_samples: list[tuple[np.ndarray, float, np.ndarray]] = field(default_factory=list)
+    attendance_marked: bool = False
 
 
-class MultiFaceTracker:
-    """Manages active face tracks using batched LK optical flow + YuNet association."""
+class CentroidIoUTracker:
+    """Lightweight centroid + IoU tracker for 1–5 simultaneous people at ~1 FPS."""
 
-    def __init__(
-        self,
-        iou_threshold: float = 0.25,
-        max_missed: int = 6,
-        stabilizer_window: int = 7,
-        confirm_frames: int = 2,
-        hysteresis_margin: float = 0.04,
-    ) -> None:
-        self.iou_threshold = float(iou_threshold)
-        self.max_missed = int(max_missed)
-        self.stabilizer_window = int(stabilizer_window)
-        self.confirm_frames = int(confirm_frames)
-        self.hysteresis_margin = float(hysteresis_margin)
-
+    def __init__(self, config: TrackingConfig | None = None) -> None:
+        self.config = config or TrackingConfig()
         self._next_id = 1
         self._tracks: list[FaceTrack] = []
-        self._prev_gray: np.ndarray | None = None
 
     @property
     def tracks(self) -> list[FaceTrack]:
@@ -113,163 +156,303 @@ class MultiFaceTracker:
 
     def reset(self) -> None:
         self._tracks.clear()
-        self._prev_gray = None
         self._next_id = 1
 
-    def update_stabilizer_params(
-        self, window_size: int, confirm_frames: int, hysteresis_margin: float
-    ) -> None:
-        self.stabilizer_window = int(window_size)
-        self.confirm_frames = int(confirm_frames)
-        self.hysteresis_margin = float(hysteresis_margin)
-        for tr in self._tracks:
-            tr.stabilizer.window_size = self.stabilizer_window
-            tr.stabilizer.confirm_frames = self.confirm_frames
-            tr.stabilizer.hysteresis_margin = self.hysteresis_margin
-
-    def _create_track(self, det: DetectedFace) -> FaceTrack:
+    def _create_track(self, det: DetectedFace, now_ts: float) -> FaceTrack:
         tid = self._next_id
         self._next_id += 1
-        tr = FaceTrack(
+        return FaceTrack(
             track_id=tid,
             bbox=det.bbox.copy(),
+            centroid=_bbox_centroid(det.bbox),
             landmarks=det.landmarks.copy(),
             det_score=det.score,
             raw_row=det.raw_row.copy(),
-            points=_sample_track_points(det.bbox, det.landmarks),
-            stabilizer=IdentityStabilizer(
-                window_size=self.stabilizer_window,
-                confirm_frames=self.confirm_frames,
-                hysteresis_margin=self.hysteresis_margin,
-            ),
-        )
-        return tr
-
-    def track_only(self, frame_gray: np.ndarray) -> list[FaceTrack]:
-        """Advance all active tracks by one intermediate frame via batched LK optical flow."""
-        if not self._tracks or self._prev_gray is None:
-            self._prev_gray = frame_gray
-            return self.tracks
-
-        h, w = frame_gray.shape[:2]
-        # Stack all track points for a single OpenCV call
-        counts = [len(tr.points) for tr in self._tracks]
-        pts_prev = np.vstack([tr.points for tr in self._tracks]).reshape(-1, 1, 2)
-
-        pts_next, status, _ = cv2.calcOpticalFlowPyrLK(
-            self._prev_gray,
-            frame_gray,
-            pts_prev,
-            None,
-            winSize=(15, 15),
-            maxLevel=2,
-            criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 10, 0.03),
+            last_seen_ts=now_ts,
         )
 
-        offset = 0
-        surviving: list[FaceTrack] = []
-        for tr, cnt in zip(self._tracks, counts):
-            p0 = pts_prev[offset : offset + cnt, 0, :]
-            p1 = pts_next[offset : offset + cnt, 0, :]
-            st = status[offset : offset + cnt, 0].astype(bool)
-            offset += cnt
+    @staticmethod
+    def _advance_missed_track(tr: FaceTrack, damping: float) -> None:
+        tr.missed_frames += 1
+        dx = tr.velocity[0] * damping
+        dy = tr.velocity[1] * damping
+        tr.bbox[0] += dx
+        tr.bbox[1] += dy
+        tr.centroid = (tr.centroid[0] + dx, tr.centroid[1] + dy)
+        tr.velocity = (tr.velocity[0] * 0.7, tr.velocity[1] * 0.7)
 
-            tr.frames_since_embed += 1
-            if np.sum(st) >= 5:
-                good0 = p0[st]
-                good1 = p1[st]
-                deltas = good1 - good0
-                dx = float(np.median(deltas[:, 0]))
-                dy = float(np.median(deltas[:, 1]))
+    def update(self, detections: list[DetectedFace], now_ts: float) -> list[FaceTrack]:
+        """Associate current frame detections with active tracks."""
+        max_missed = max(0, int(self.config.max_missed_frames))
+        damping = float(self.config.velocity_damping)
 
-                # Estimate mild scale factor from point spread around centroid
-                c0 = np.median(good0, axis=0)
-                c1 = np.median(good1, axis=0)
-                r0 = np.median(np.linalg.norm(good0 - c0, axis=1))
-                r1 = np.median(np.linalg.norm(good1 - c1, axis=1))
-                scale = float(np.clip(r1 / max(r0, 1e-3), 0.90, 1.10)) if r0 > 4.0 else 1.0
-
-                cx = tr.bbox[0] + tr.bbox[2] * 0.5 + dx
-                cy = tr.bbox[1] + tr.bbox[3] * 0.5 + dy
-                nw = float(np.clip(tr.bbox[2] * scale, 24.0, float(w)))
-                nh = float(np.clip(tr.bbox[3] * scale, 24.0, float(h)))
-                nx = float(np.clip(cx - nw * 0.5, 0.0, max(0.0, w - nw)))
-                ny = float(np.clip(cy - nh * 0.5, 0.0, max(0.0, h - nh)))
-
-                tr.bbox = np.array([nx, ny, nw, nh], dtype=np.float32)
-                tr.landmarks = tr.landmarks + np.array([dx, dy], dtype=np.float32)
-                tr.points = good1 if len(good1) == cnt else _sample_track_points(tr.bbox, tr.landmarks)
-                tr._velocity = np.array([dx, dy], dtype=np.float32)
-                surviving.append(tr)
-            else:
-                # Fallback constant-velocity shift
-                nx = float(np.clip(tr.bbox[0] + tr._velocity[0], 0.0, max(0.0, w - tr.bbox[2])))
-                ny = float(np.clip(tr.bbox[1] + tr._velocity[1], 0.0, max(0.0, h - tr.bbox[3])))
-                tr.bbox[0], tr.bbox[1] = nx, ny
-                tr.points = _sample_track_points(tr.bbox, tr.landmarks)
-                surviving.append(tr)
-
-        self._tracks = surviving
-        self._prev_gray = frame_gray
-        return self.tracks
-
-    def update_with_detections(
-        self, frame_gray: np.ndarray, detections: list[DetectedFace]
-    ) -> list[FaceTrack]:
-        """Associate YuNet detections with active tracks using Hungarian IoU matching."""
         for tr in self._tracks:
-            tr.frames_since_embed += 1
+            tr.age_frames += 1
+            tr.matched_current_frame = False
 
         if not self._tracks:
-            self._tracks = [self._create_track(d) for d in detections]
-            self._prev_gray = frame_gray
+            self._tracks = [self._create_track(d, now_ts) for d in detections]
             return self.tracks
 
         if not detections:
             kept: list[FaceTrack] = []
             for tr in self._tracks:
-                tr.missed_detections += 1
-                if tr.missed_detections <= self.max_missed:
+                self._advance_missed_track(tr, damping)
+                if tr.missed_frames <= max_missed:
                     kept.append(tr)
             self._tracks = kept
-            self._prev_gray = frame_gray
             return self.tracks
 
-        track_boxes = np.vstack([tr.bbox for tr in self._tracks])
-        det_boxes = np.vstack([d.bbox for d in detections])
-        iou_mat = compute_iou_matrix(track_boxes, det_boxes)
+        pred_boxes = np.empty((len(self._tracks), 4), dtype=np.float32)
+        pred_centroids: list[tuple[float, float]] = []
+        track_diags: list[float] = []
+        for idx, tr in enumerate(self._tracks):
+            dx = tr.velocity[0] * damping
+            dy = tr.velocity[1] * damping
+            pb = tr.bbox.copy()
+            pb[0] += dx
+            pb[1] += dy
+            pred_boxes[idx] = pb
+            pred_centroids.append((tr.centroid[0] + dx, tr.centroid[1] + dy))
+            track_diags.append(max(1.0, math.hypot(float(tr.bbox[2]), float(tr.bbox[3]))))
 
-        # Hungarian assignment minimizing (1 - IoU)
-        row_ind, col_ind = linear_sum_assignment(1.0 - iou_mat)
+        det_boxes = np.vstack([d.bbox for d in detections])
+        iou_mat = compute_iou_matrix(pred_boxes, det_boxes)
+
+        n_t, n_d = len(self._tracks), len(detections)
+        cost_mat = np.full((n_t, n_d), 10.0, dtype=np.float32)
+        valid_mask = np.zeros((n_t, n_d), dtype=bool)
+
+        max_dist = max(0.1, float(self.config.max_centroid_distance))
+        iou_thresh = float(self.config.iou_threshold)
+        w_iou = float(self.config.iou_weight)
+        w_dist = float(self.config.distance_weight)
+
+        for r in range(n_t):
+            pcx, pcy = pred_centroids[r]
+            tdiag = track_diags[r]
+            for c in range(n_d):
+                det = detections[c]
+                dcx, dcy = _bbox_centroid(det.bbox)
+                ddiag = max(1.0, math.hypot(float(det.bbox[2]), float(det.bbox[3])))
+                dist_norm = math.hypot(dcx - pcx, dcy - pcy) / max(tdiag, ddiag, 1.0)
+                iou = float(iou_mat[r, c])
+                size_ratio = min(tdiag, ddiag) / max(tdiag, ddiag)
+
+                if iou >= iou_thresh or (dist_norm <= max_dist and size_ratio >= 0.45):
+                    dist_sim = max(0.0, 1.0 - (dist_norm / max_dist))
+                    cost_mat[r, c] = 1.0 - (w_iou * iou + w_dist * dist_sim)
+                    valid_mask[r, c] = True
+
+        row_ind, col_ind = _solve_assignment(cost_mat)
         matched_tracks: set[int] = set()
         matched_dets: set[int] = set()
 
         for r, c in zip(row_ind, col_ind):
-            if iou_mat[r, c] >= self.iou_threshold:
-                tr = self._tracks[r]
-                det = detections[c]
-                tr.bbox = det.bbox.copy()
-                tr.landmarks = det.landmarks.copy()
-                tr.det_score = det.score
-                tr.raw_row = det.raw_row.copy()
-                tr.points = _sample_track_points(det.bbox, det.landmarks)
-                tr.missed_detections = 0
-                matched_tracks.add(r)
-                matched_dets.add(c)
+            if not valid_mask[r, c]:
+                continue
+            tr = self._tracks[r]
+            det = detections[c]
+            new_cx, new_cy = _bbox_centroid(det.bbox)
+            dt_frames = max(1, tr.missed_frames + 1)
+            inst_vx = (new_cx - tr.centroid[0]) / float(dt_frames)
+            inst_vy = (new_cy - tr.centroid[1]) / float(dt_frames)
+            if tr.hits <= 1:
+                tr.velocity = (inst_vx, inst_vy)
+            else:
+                tr.velocity = (
+                    0.5 * inst_vx + 0.5 * tr.velocity[0],
+                    0.5 * inst_vy + 0.5 * tr.velocity[1],
+                )
+            tr.bbox = det.bbox.copy()
+            tr.centroid = (new_cx, new_cy)
+            tr.landmarks = det.landmarks.copy()
+            tr.det_score = det.score
+            tr.raw_row = det.raw_row.copy()
+            tr.last_seen_ts = now_ts
+            tr.hits += 1
+            tr.missed_frames = 0
+            tr.matched_current_frame = True
+            matched_tracks.add(r)
+            matched_dets.add(c)
 
         surviving: list[FaceTrack] = []
         for idx, tr in enumerate(self._tracks):
             if idx in matched_tracks:
                 surviving.append(tr)
             else:
-                tr.missed_detections += 1
-                if tr.missed_detections <= self.max_missed:
+                self._advance_missed_track(tr, damping)
+                if tr.missed_frames <= max_missed:
                     surviving.append(tr)
 
         for idx, det in enumerate(detections):
             if idx not in matched_dets:
-                surviving.append(self._create_track(det))
+                surviving.append(self._create_track(det, now_ts))
 
         self._tracks = surviving
-        self._prev_gray = frame_gray
         return self.tracks
+
+
+@dataclass(slots=True)
+class TrackStepResult:
+    """Outcome of evaluating one track on the current frame."""
+
+    ran_recognition: bool
+    quality: QualityReport | None
+    match: MatchResult | None
+    state: TrackState
+    ready_to_register_new: bool = False
+
+
+class TrackRecognitionController:
+    """State machine minimizing recognizer invocations across active face tracks."""
+
+    def __init__(
+        self,
+        recognizer: BaseFaceRecognizer,
+        matcher: GalleryMatcher,
+        rec_config: RecognitionConfig,
+        quality_config: QualityConfig,
+    ) -> None:
+        self.recognizer = recognizer
+        self.matcher = matcher
+        self.rec_config = rec_config
+        self.quality_config = quality_config
+
+    def evaluate_track(
+        self,
+        track: FaceTrack,
+        frame: np.ndarray,
+        now_ts: float,
+    ) -> TrackStepResult:
+        """Evaluate whether `track` needs recognition and update its state."""
+        if not track.matched_current_frame:
+            return TrackStepResult(False, None, None, track.state)
+
+        # 1. Cached identity fast path
+        if track.state == TrackState.CONFIRMED:
+            reverify = float(self.rec_config.reverify_interval_seconds)
+            if reverify <= 0.0 or (now_ts - track.last_recognition_ts) < reverify:
+                return TrackStepResult(False, None, None, track.state)
+
+        # 2. Fast quality check on face crop
+        det = DetectedFace(
+            bbox=track.bbox,
+            landmarks=track.landmarks,
+            score=track.det_score,
+            raw_row=track.raw_row,
+        )
+        quality = assess_face_quality(frame, det, self.quality_config)
+
+        # 3. Cooldown gate for unknown faces
+        was_cooldown = track.state == TrackState.UNKNOWN_COOLDOWN
+        if was_cooldown:
+            elapsed = now_ts - track.last_recognition_ts
+            cooldown_expired = elapsed >= float(self.rec_config.unknown_retry_cooldown)
+            quality_improved = (
+                quality.acceptable
+                and (quality.quality_score - track.last_quality_score)
+                >= float(self.rec_config.quality_improvement_margin)
+            )
+            if not (cooldown_expired or quality_improved):
+                return TrackStepResult(False, quality, None, track.state)
+
+        if not quality.acceptable:
+            return TrackStepResult(False, quality, None, track.state)
+
+        # 4. Run recognizer + gallery match
+        aligned, emb = self.recognizer.extract_embedding(frame, track.raw_row)
+        match = self.matcher.match(
+            emb,
+            threshold=self.rec_config.similarity_threshold,
+            top_k=self.rec_config.top_k_embeddings,
+            margin=self.rec_config.margin_threshold,
+        )
+        track.last_recognition_ts = now_ts
+        track.last_quality_score = quality.quality_score
+
+        # 5. Strong immediate confirmation
+        strong_thresh = max(
+            float(self.rec_config.similarity_threshold),
+            float(self.rec_config.strong_threshold),
+        )
+        if match.is_known and match.similarity >= strong_thresh:
+            track.state = TrackState.CONFIRMED
+            track.confirmed_gallery_key = match.name
+            track.confirmed_similarity = float(match.similarity)
+            track.uncertain_attempts = 0
+            track.unknown_attempts = 0
+            track.unknown_samples.clear()
+            track.candidate_history.clear()
+            return TrackStepResult(True, quality, match, track.state)
+
+        # 6. Borderline temporal confirmation
+        is_borderline = match.is_known or (
+            match.best_candidate != "UNKNOWN"
+            and match.best_score >= float(self.rec_config.similarity_threshold)
+        )
+        if is_borderline:
+            window = max(1, int(self.rec_config.confirm_window))
+            if track.candidate_history.maxlen != window:
+                track.candidate_history = deque(track.candidate_history, maxlen=window)
+            track.candidate_history.append(
+                (match.best_candidate, float(match.best_score), bool(match.is_known))
+            )
+            track.uncertain_attempts += 1
+            track.unknown_attempts = 0
+
+            scores_by_name: dict[str, list[float]] = defaultdict(list)
+            for cand_name, cand_score, cand_known in track.candidate_history:
+                if cand_known or cand_score >= float(self.rec_config.similarity_threshold):
+                    scores_by_name[cand_name].append(cand_score)
+
+            if scores_by_name:
+                top_name, top_scores = max(
+                    scores_by_name.items(),
+                    key=lambda kv: (len(kv[1]), float(np.mean(kv[1]))),
+                )
+                mean_sim = float(np.mean(top_scores))
+                if (
+                    len(top_scores) >= max(1, int(self.rec_config.confirm_hits))
+                    and mean_sim >= float(self.rec_config.similarity_threshold)
+                ):
+                    track.state = TrackState.CONFIRMED
+                    track.confirmed_gallery_key = top_name
+                    track.confirmed_similarity = mean_sim
+                    track.uncertain_attempts = 0
+                    track.unknown_attempts = 0
+                    track.unknown_samples.clear()
+                    track.candidate_history.clear()
+                    return TrackStepResult(True, quality, match, track.state)
+
+            if track.uncertain_attempts >= window:
+                track.state = TrackState.UNKNOWN_COOLDOWN
+                track.uncertain_attempts = 0
+                track.candidate_history.clear()
+            else:
+                track.state = TrackState.UNCERTAIN
+            return TrackStepResult(True, quality, match, track.state)
+
+        # 7. Unknown face handling
+        if was_cooldown:
+            track.state = TrackState.UNKNOWN_COOLDOWN
+            return TrackStepResult(True, quality, match, track.state)
+
+        track.unknown_attempts += 1
+        track.unknown_samples.append((emb, quality.quality_score, aligned))
+        need_unknown = max(1, int(self.rec_config.unknown_confirm_frames))
+
+        if track.unknown_attempts >= need_unknown:
+            if self.rec_config.auto_register_new_person:
+                return TrackStepResult(
+                    True, quality, match, track.state, ready_to_register_new=True
+                )
+            track.state = TrackState.UNKNOWN_COOLDOWN
+            track.unknown_attempts = 0
+            track.uncertain_attempts = 0
+            track.unknown_samples.clear()
+            track.candidate_history.clear()
+            return TrackStepResult(True, quality, match, track.state)
+
+        track.state = TrackState.UNCERTAIN
+        return TrackStepResult(True, quality, match, track.state)
