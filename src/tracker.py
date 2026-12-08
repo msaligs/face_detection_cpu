@@ -138,7 +138,6 @@ class FaceTrack:
     candidate_history: deque[tuple[str, float, bool]] = field(default_factory=deque)
     uncertain_attempts: int = 0
     unknown_attempts: int = 0
-    unknown_samples: list[tuple[np.ndarray, float, np.ndarray]] = field(default_factory=list)
     attendance_marked: bool = False
 
 
@@ -301,7 +300,6 @@ class TrackStepResult:
     quality: QualityReport | None
     match: MatchResult | None
     state: TrackState
-    ready_to_register_new: bool = False
 
 
 class TrackRecognitionController:
@@ -361,7 +359,7 @@ class TrackRecognitionController:
             return TrackStepResult(False, quality, None, track.state)
 
         # 4. Run recognizer + gallery match
-        aligned, emb = self.recognizer.extract_embedding(frame, track.raw_row)
+        _, emb = self.recognizer.extract_embedding(frame, track.raw_row)
         match = self.matcher.match(
             emb,
             threshold=self.rec_config.similarity_threshold,
@@ -382,7 +380,6 @@ class TrackRecognitionController:
             track.confirmed_similarity = float(match.similarity)
             track.uncertain_attempts = 0
             track.unknown_attempts = 0
-            track.unknown_samples.clear()
             track.candidate_history.clear()
             return TrackStepResult(True, quality, match, track.state)
 
@@ -421,7 +418,6 @@ class TrackRecognitionController:
                     track.confirmed_similarity = mean_sim
                     track.uncertain_attempts = 0
                     track.unknown_attempts = 0
-                    track.unknown_samples.clear()
                     track.candidate_history.clear()
                     return TrackStepResult(True, quality, match, track.state)
 
@@ -433,24 +429,17 @@ class TrackRecognitionController:
                 track.state = TrackState.UNCERTAIN
             return TrackStepResult(True, quality, match, track.state)
 
-        # 7. Unknown face handling
+        # 7. Unknown face handling (no auto-enrollment; enter cooldown after confirm attempts)
         if was_cooldown:
             track.state = TrackState.UNKNOWN_COOLDOWN
             return TrackStepResult(True, quality, match, track.state)
 
         track.unknown_attempts += 1
-        track.unknown_samples.append((emb, quality.quality_score, aligned))
-        need_unknown = max(1, int(self.rec_config.unknown_confirm_frames))
-
+        need_unknown = max(1, int(self.rec_config.unknown_confirm_attempts))
         if track.unknown_attempts >= need_unknown:
-            if self.rec_config.auto_register_new_person:
-                return TrackStepResult(
-                    True, quality, match, track.state, ready_to_register_new=True
-                )
             track.state = TrackState.UNKNOWN_COOLDOWN
             track.unknown_attempts = 0
             track.uncertain_attempts = 0
-            track.unknown_samples.clear()
             track.candidate_history.clear()
             return TrackStepResult(True, quality, match, track.state)
 

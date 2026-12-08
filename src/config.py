@@ -102,11 +102,10 @@ class RecognitionConfig:
     top_k_embeddings: int = 3
     confirm_hits: int = 2
     confirm_window: int = 4
-    unknown_confirm_frames: int = 2
+    unknown_confirm_attempts: int = 2
     unknown_retry_cooldown: float = 5.0
     quality_improvement_margin: float = 0.15
     reverify_interval_seconds: float = 0.0
-    auto_register_new_person: bool = True
 
 
 @dataclass
@@ -173,6 +172,31 @@ class OpenCVConfig:
 
 
 @dataclass
+class EnrollmentConfig:
+    target_fps: float = 4.0
+    max_samples: int = 15
+    min_samples: int = 3
+    diversity_cos_threshold: float = 0.95
+    min_face_size: int = 48
+    min_det_score: float = 0.78
+    min_sharpness: float = 25.0
+    min_brightness: float = 25.0
+    max_brightness: float = 235.0
+
+
+@dataclass
+class ServerConfig:
+    enabled: bool = False
+    host: str = "0.0.0.0"
+    port: int = 8000
+    allowed_origins: list[str] = field(
+        default_factory=lambda: ["https://staging-api.rastaa.ai"]
+    )
+    require_origin: bool = False
+    enrollment: EnrollmentConfig = field(default_factory=EnrollmentConfig)
+
+
+@dataclass
 class AppConfig:
     """Single source of truth for all application settings."""
 
@@ -186,6 +210,7 @@ class AppConfig:
     schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
     api: APIConfig = field(default_factory=APIConfig)
     opencv: OpenCVConfig = field(default_factory=OpenCVConfig)
+    server: ServerConfig = field(default_factory=ServerConfig)
 
     def __post_init__(self) -> None:
         self.paths.data_dir = Path(self.paths.data_dir)
@@ -260,6 +285,12 @@ class AppConfig:
         if isinstance(raw_payload, dict):
             api_cfg.payload = _merge(APIPayloadConfig, raw_payload)
 
+        raw_server = dict(raw.get("server") or {})
+        raw_enroll = raw_server.pop("enrollment", None)
+        server_cfg = _merge(ServerConfig, raw_server)
+        if isinstance(raw_enroll, dict):
+            server_cfg.enrollment = _merge(EnrollmentConfig, raw_enroll)
+
         return cls(
             paths=paths_cfg,
             camera=_merge(CameraConfig, raw.get("camera")),
@@ -271,4 +302,5 @@ class AppConfig:
             schedule=_merge(ScheduleConfig, raw.get("schedule")),
             api=api_cfg,
             opencv=_merge(OpenCVConfig, raw.get("opencv")),
+            server=server_cfg,
         )

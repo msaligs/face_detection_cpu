@@ -130,14 +130,11 @@ class TestAttendanceSystem(unittest.TestCase):
         cfg = AppConfig.from_yaml(root / "config.yaml")
         self.assertEqual(cfg.camera.source, 0)
         self.assertFalse(cfg.camera.is_rtsp)
-        self.assertEqual(
-            cfg.api.endpoint_url,
-            "https://staging-api.rastaa.ai/api/external/hubs/attendance",
-        )
         self.assertIn("client-app-id", cfg.api.headers)
         self.assertEqual(cfg.api.payload.fields.get("userId"), "user_id")
 
         ex = AppConfig.from_yaml(root / "config.example.yaml")
+        self.assertIsInstance(ex.api.endpoint_url, str)
         self.assertTrue(ex.camera.is_rtsp)
         self.assertTrue(str(ex.camera.source).startswith("rtsp://"))
 
@@ -167,15 +164,12 @@ class TestAttendanceSystem(unittest.TestCase):
         finally:
             reader.stop()
 
-    def test_new_person_auto_store_and_daily_dedup(self) -> None:
+    def test_enrolled_person_attendance_and_unknown_not_enrolled(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = AppConfig(
                 paths=PathsConfig(data_dir=Path(tmp)),
                 roi=ROIConfig(enabled=True, normalized=True, x1=0.2, y1=0.2, x2=0.8, y2=0.8),
-                recognition=RecognitionConfig(
-                    unknown_confirm_frames=2,
-                    auto_register_new_person=True,
-                ),
+                recognition=RecognitionConfig(unknown_confirm_attempts=1),
                 quality=QualityConfig(min_face_size=40, min_sharpness=20.0),
                 schedule=ScheduleConfig(enabled=False, timezone="Asia/Kolkata"),
             )
@@ -194,19 +188,30 @@ class TestAttendanceSystem(unittest.TestCase):
             )
             frame = _sharp_frame()
 
-            # Frame 1: unknown person seen (1st good sample)
-            out1 = system.process_frame(frame, now_mono=1.0)
-            self.assertEqual(out1.detections_total, 2)
-            self.assertEqual(out1.detections_in_roi, 1)
-            self.assertEqual(len(out1.newly_registered), 0)
-            self.assertEqual(len(out1.newly_marked), 0)
+            # Unknown face on RTSP must NOT be enrolled automatically
+            out_unk = system.process_frame(frame, now_mono=1.0)
+            self.assertEqual(out_unk.detections_total, 2)
+            self.assertEqual(out_unk.detections_in_roi, 1)
+            self.assertEqual(len(out_unk.newly_marked), 0)
+            self.assertEqual(db.count_users(), 0)
 
-            # Frame 2: 2nd good unknown sample -> auto-stored in users + marked for today
-            out2 = system.process_frame(frame, now_mono=2.0)
-            self.assertEqual(len(out2.newly_registered), 1)
-            self.assertEqual(len(out2.newly_marked), 1)
-            new_user_id = out2.newly_registered[0].id
-            self.assertEqual(len(db.list_users()), 1)
+            # Enroll user (as POST /enroll/video does) and reload gallery
+            emb = np.zeros((3, 128), dtype=np.float32)
+            emb[:, 0] = 1.0
+            enrolled = db.enroll_user(
+                full_name="Alice Enrolled",
+                user_id=7154,
+                embeddings=emb,
+                qualities=np.array([0.85, 0.88, 0.90], dtype=np.float32),
+                source_type="video",
+            )
+            system.reload_gallery()
+            system.tracker.reset()
+
+            # Enrolled person detected -> marked once for today
+            out1 = system.process_frame(frame, now_mono=2.0)
+            self.assertEqual(len(out1.newly_marked), 1)
+            self.assertEqual(out1.newly_marked[0].record.user_id, enrolled.id)
 
             # Verify queued outbox payload contains userId, UTC timestamp, and JPEG base64 image
             import json
@@ -214,31 +219,29 @@ class TestAttendanceSystem(unittest.TestCase):
             outbox_items = db.claim_pending_outbox(now_epoch=time.time() + 1.0, limit=5)
             self.assertEqual(len(outbox_items), 1)
             payload = json.loads(outbox_items[0].payload_json)
-            self.assertEqual(payload["userId"], new_user_id)
+            self.assertEqual(payload["userId"], 7154)
             self.assertEqual(payload["timestamp"], "2026-12-07T04:30:00Z")
             self.assertTrue(payload["image"].startswith("/9j/"))
             db.recover_inflight_outbox()
 
-            # Frame 3: cached track -> 0 SFace calls, no duplicate attendance
-            out3 = system.process_frame(frame, now_mono=3.0)
-            self.assertEqual(out3.sface_calls, 0)
-            self.assertEqual(len(out3.newly_marked), 0)
+            # Next frame: cached track -> 0 SFace calls, no duplicate attendance
+            out2 = system.process_frame(frame, now_mono=3.0)
+            self.assertEqual(out2.sface_calls, 0)
+            self.assertEqual(len(out2.newly_marked), 0)
 
-            # Person leaves and re-enters on same day -> recognized as stored user, NOT re-stored, NOT duplicated
+            # Person leaves and re-enters on same day -> recognized, NOT duplicated
             system.tracker.reset()
-            out4 = system.process_frame(frame, now_mono=10.0)
-            self.assertEqual(out4.sface_calls, 1)
-            self.assertEqual(len(out4.newly_registered), 0)
-            self.assertEqual(len(out4.newly_marked), 0)
-            self.assertEqual(len(db.list_users()), 1)
+            out3 = system.process_frame(frame, now_mono=10.0)
+            self.assertEqual(out3.sface_calls, 1)
+            self.assertEqual(len(out3.newly_marked), 0)
             self.assertEqual(len(db.list_attendance(date="2026-12-07")), 1)
 
             # Next day -> same person recognized -> marked once for new calendar day
             day_holder[0] = datetime(2026, 12, 8, 9, 30, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
             system.tracker.reset()
-            out5 = system.process_frame(frame, now_mono=20.0)
-            self.assertEqual(len(out5.newly_marked), 1)
-            self.assertEqual(out5.newly_marked[0].record.user_id, new_user_id)
+            out4 = system.process_frame(frame, now_mono=20.0)
+            self.assertEqual(len(out4.newly_marked), 1)
+            self.assertEqual(out4.newly_marked[0].record.user_id, 7154)
             self.assertEqual(len(db.list_attendance()), 2)
 
             # Short run() lifecycle check -> writes start/stop banners to both logs cleanly
@@ -259,7 +262,6 @@ class TestAttendanceSystem(unittest.TestCase):
             cfg = AppConfig(
                 paths=PathsConfig(data_dir=Path(tmp)),
                 camera=CameraConfig(processing_fps=10.0),
-                recognition=RecognitionConfig(unknown_confirm_frames=1, auto_register_new_person=True),
                 quality=QualityConfig(min_face_size=40, min_sharpness=20.0),
                 schedule=ScheduleConfig(
                     enabled=True,
@@ -271,9 +273,17 @@ class TestAttendanceSystem(unittest.TestCase):
                 ),
             )
             db = FaceDatabase(cfg)
+            emb = np.zeros((3, 128), dtype=np.float32)
+            emb[:, 0] = 1.0
+            db.enroll_user(
+                full_name="Alice Summary",
+                user_id=7154,
+                embeddings=emb,
+                qualities=np.array([0.85, 0.88, 0.90], dtype=np.float32),
+                source_type="video",
+            )
             det = _StubDetector([_det_at(120, 80, 80, 80)])
             rec = _StubRecognizer()
-            # Start inside window (17:59:59), then flip past end_time (18:00:01) once frame is processed
             in_dt = datetime(2026, 12, 7, 17, 59, 59, tzinfo=ZoneInfo("Asia/Kolkata"))
             out_dt = datetime(2026, 12, 7, 18, 0, 1, tzinfo=ZoneInfo("Asia/Kolkata"))
             is_open = [True]
@@ -290,7 +300,6 @@ class TestAttendanceSystem(unittest.TestCase):
                 scheduler=sched,
                 capture_factory=mock_cap.factory,
             )
-            # Run one frame inside operating hours, then transition past business hours end
             import threading
 
             t = threading.Thread(target=system.run, kwargs={"duration_seconds": 2.0}, daemon=True)
@@ -303,7 +312,6 @@ class TestAttendanceSystem(unittest.TestCase):
             system.stop()
             t.join(timeout=2.0)
             self.assertEqual(len(db.list_attendance(date="2026-12-07")), 1)
-            self.assertEqual(len(db.list_users_created_on("2026-12-07")), 1)
 
 
 if __name__ == "__main__":

@@ -165,10 +165,9 @@ class TestRecognitionStateMachine(unittest.TestCase):
             recognizer=rec,
             matcher=self._build_gallery(),
             rec_config=RecognitionConfig(
-                unknown_confirm_frames=1,
+                unknown_confirm_attempts=1,
                 unknown_retry_cooldown=10.0,
                 quality_improvement_margin=0.15,
-                auto_register_new_person=False,
             ),
             quality_config=QualityConfig(min_face_size=40, min_sharpness=20.0),
         )

@@ -19,11 +19,11 @@ class TestAttendanceDatabase(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.cfg = AppConfig(paths=PathsConfig(data_dir=Path(self._tmp.name)))
         self.db = FaceDatabase(self.cfg)
-        self.user = self.db.register_new_person(
-            embeddings=np.ones((3, 128), dtype=np.float32),
-            avg_quality=0.85,
-            source_type="rtsp",
+        self.user = self.db.enroll_user(
             full_name="Alice Test",
+            embeddings=np.ones((3, 128), dtype=np.float32),
+            qualities=np.array([0.85, 0.85, 0.85], dtype=np.float32),
+            source_type="video",
         )
 
     def tearDown(self) -> None:

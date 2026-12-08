@@ -12,6 +12,20 @@ def main() -> int:
     config_path = Path(__file__).resolve().parent / "config.yaml"
     config = AppConfig.from_yaml(config_path)
     system = AttendanceSystem(config)
+
+    if config.server.enabled:
+        import uvicorn
+        from src.web_api import create_app
+
+        app = create_app(config=config, attendance_system=system, start_attendance=True)
+        uvicorn.run(
+            app,
+            host=config.server.host,
+            port=int(config.server.port),
+            log_level="warning",
+        )
+        return 0
+
     system.run()
     return 0
 

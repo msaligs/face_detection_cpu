@@ -132,8 +132,11 @@ def benchmark_pipeline_simulation(
             emb_mat = np.ones((3, 128), dtype=np.float32)
             emb_mat /= np.linalg.norm(emb_mat, axis=1, keepdims=True)
 
-        db.register_new_person(
-            embeddings=emb_mat, avg_quality=0.85, source_type="rtsp", full_name="Benchmark Person"
+        db.enroll_user(
+            full_name="Benchmark Person",
+            embeddings=emb_mat,
+            qualities=np.array([0.85, 0.85, 0.85], dtype=np.float32),
+            source_type="video",
         )
 
         system = AttendanceSystem(config=cfg, database=db, detector=det, recognizer=rec)

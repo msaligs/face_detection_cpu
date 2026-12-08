@@ -96,7 +96,6 @@ class FrameOutcome:
     sface_calls: int
     detection_ms: float
     total_ms: float
-    newly_registered: list[UserRecord] = field(default_factory=list)
     newly_marked: list[AttendanceMarkResult] = field(default_factory=list)
 
 
@@ -137,6 +136,7 @@ class AttendanceSystem:
         self.tracker = CentroidIoUTracker(config.tracking)
         self.matcher = GalleryMatcher(embedding_dim=self.recognizer.embedding_dim)
         self._user_map: dict[str, UserRecord] = {}
+        self._gallery_lock = threading.RLock()
         self.reload_gallery()
 
         self.controller = TrackRecognitionController(
@@ -154,6 +154,7 @@ class AttendanceSystem:
         )
         self._frame_counter = 0
         self._stop_event = threading.Event()
+        self._running = False
         self._stop_reason = "completed"
 
         # Log-deduplication state so consecutive identical frames don't spam face_recognition.log
@@ -173,14 +174,21 @@ class AttendanceSystem:
         self._window_quality_skips = 0
         self._window_dup_skips = 0
 
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
     def reload_gallery(self) -> int:
         gallery, user_map = self.database.load_gallery_with_users()
-        self.matcher.update_gallery(gallery)
-        self._user_map = user_map
+        with self._gallery_lock:
+            self.matcher.update_gallery(gallery)
+            self._user_map = user_map
+            count = self.matcher.identity_count
+            emb_count = self.matcher.embedding_count
         app_log.info(
-            f"[APP] Gallery loaded | users={self.matcher.identity_count} embeddings={self.matcher.embedding_count}"
+            f"[APP] Gallery loaded | users={count} embeddings={emb_count}"
         )
-        return self.matcher.identity_count
+        return count
 
     def _sync_calendar_day(self, today: str) -> None:
         if today != self._current_date:
@@ -203,10 +211,9 @@ class AttendanceSystem:
         self._window_dup_skips = 0
 
     def _log_business_summary(self, end_dt, heading: str) -> None:
-        """Write a clean, readable summary of attendance, new faces, and API status to event_pp.log."""
+        """Write a clean, readable summary of attendance and API status to event_pp.log."""
         summary_date = self._window_date or self.scheduler.today_str(end_dt)
         attendance_rows = list(reversed(self.database.list_attendance(date=summary_date, limit=500)))
-        new_users = self.database.list_users_created_on(summary_date)
         total_users = self.database.count_users()
         outbox = self.database.get_outbox_summary()
 
@@ -217,20 +224,12 @@ class AttendanceSystem:
         lines = [
             f"-------------------- {heading} ({summary_date}) --------------------",
             f"  Camera           : {self.config.camera.camera_id} | Active Window: {start_str} -> {end_str}",
-            f"  Attendance Marked: {len(attendance_rows)} person(s)",
+            f"  Attendance Marked: {len(attendance_rows)} person(s) | Enrolled gallery users: {total_users}",
         ]
         for idx, rec in enumerate(attendance_rows, start=1):
             t_part = rec.marked_at.split("T", 1)[1][:8] if "T" in rec.marked_at else rec.marked_at
             lines.append(
                 f"    {idx}. {rec.full_name} (user_id={rec.user_id}) | time={t_part} | sim={rec.similarity:.2f}"
-            )
-
-        lines.append(
-            f"  New Faces Stored : {len(new_users)} new today | Total gallery users: {total_users}"
-        )
-        for u in new_users:
-            lines.append(
-                f"    - {u.fullName} (user_id={u.id}, samples={u.sample_count}, quality={u.avg_quality:.2f})"
             )
 
         lines.append(
@@ -246,6 +245,7 @@ class AttendanceSystem:
 
         for line in lines:
             app_log.info(line)
+
     def _reset_tracking_and_log_state(self) -> None:
         self.tracker.reset()
         self._last_detect_sig = None
@@ -253,38 +253,6 @@ class AttendanceSystem:
         self._last_quality_reason.clear()
         self._logged_already_marked_tracks.clear()
         self._logged_cooldown_tracks.clear()
-
-    def _register_and_confirm_track(self, tr: FaceTrack, frame_num: int) -> UserRecord | None:
-        """Store embeddings for a new unknown person and confirm their track."""
-        if not tr.unknown_samples:
-            return None
-        embs = np.vstack([s[0] for s in tr.unknown_samples]).astype(np.float32)
-        avg_q = float(np.mean([s[1] for s in tr.unknown_samples]))
-        best_thumb = max(tr.unknown_samples, key=lambda s: s[1])[2]
-        source = "rtsp" if self.config.camera.is_rtsp else "webcam"
-
-        user = self.database.register_new_person(
-            embeddings=embs,
-            avg_quality=avg_q,
-            source_type=source,
-            thumbnail=best_thumb,
-            created_at=self.scheduler.now().replace(microsecond=0).isoformat(),
-        )
-        self.reload_gallery()
-
-        tr.state = TrackState.CONFIRMED
-        tr.confirmed_gallery_key = user.fullName
-        tr.confirmed_similarity = 1.0
-        tr.unknown_attempts = 0
-        tr.uncertain_attempts = 0
-        tr.unknown_samples.clear()
-        tr.candidate_history.clear()
-
-        face_log.info(
-            f"[REGISTER] frame=#{frame_num} track={tr.track_id} NEW_USER_STORED "
-            f"user_id={user.id} name={user.fullName} samples={user.sample_count} avg_quality={avg_q:.2f}"
-        )
-        return user
 
     def process_frame(
         self, frame: np.ndarray, now_mono: float | None = None
@@ -334,7 +302,6 @@ class AttendanceSystem:
             )
 
         sface_calls = 0
-        newly_registered: list[UserRecord] = []
         newly_marked: list[AttendanceMarkResult] = []
         source_type = "rtsp" if self.config.camera.is_rtsp else "webcam"
 
@@ -348,7 +315,8 @@ class AttendanceSystem:
             if not tr.matched_current_frame:
                 continue
 
-            step = self.controller.evaluate_track(tr, proc_frame, mono_ts)
+            with self._gallery_lock:
+                step = self.controller.evaluate_track(tr, proc_frame, mono_ts)
 
             # Log quality failure only when the rejection reason changes for this track
             if step.quality is not None and not step.quality.acceptable:
@@ -383,11 +351,6 @@ class AttendanceSystem:
                         f"score={step.match.best_score:.3f} state={step.state.value} quality={q_val:.2f}"
                     )
 
-            if step.ready_to_register_new:
-                new_user = self._register_and_confirm_track(tr, frame_num)
-                if new_user is not None:
-                    newly_registered.append(new_user)
-
             if tr.state == TrackState.CONFIRMED and tr.confirmed_gallery_key:
                 _, started_ts = self._known_tracks.get(tr.track_id, (None, mono_ts))
                 self._known_tracks[tr.track_id] = (tr.confirmed_gallery_key, started_ts)
@@ -397,9 +360,10 @@ class AttendanceSystem:
                 and tr.confirmed_gallery_key
                 and not tr.attendance_marked
             ):
-                user = self._user_map.get(tr.confirmed_gallery_key) or self.database.get_user(
-                    tr.confirmed_gallery_key
-                )
+                with self._gallery_lock:
+                    user = self._user_map.get(tr.confirmed_gallery_key)
+                if user is None:
+                    user = self.database.get_user(tr.confirmed_gallery_key)
                 if user is None:
                     continue
 
@@ -468,7 +432,6 @@ class AttendanceSystem:
             sface_calls=sface_calls,
             detection_ms=det_ms,
             total_ms=total_ms,
-            newly_registered=newly_registered,
             newly_marked=newly_marked,
         )
 
@@ -521,6 +484,8 @@ class AttendanceSystem:
         next_tick = time.monotonic()
 
         try:
+            self._stop_event.clear()
+            self._running = True
             self.outbox.start()
             while not self._stop_event.is_set():
                 if deadline is not None and time.monotonic() >= deadline:
@@ -595,6 +560,7 @@ class AttendanceSystem:
                 if wait_s > 0:
                     self._stop_event.wait(wait_s)
         finally:
+            self._running = False
             self.reader.stop()
             self.outbox.stop()
             stop_dt = self.scheduler.now()

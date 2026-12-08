@@ -96,6 +96,46 @@ def _now_iso() -> str:
     return datetime.now().astimezone().replace(microsecond=0).isoformat()
 
 
+def select_diverse_embeddings(
+    embeddings: np.ndarray,
+    qualities: np.ndarray,
+    max_samples: int,
+    diversity_cos_threshold: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Select high-quality, non-redundant representative embeddings via greedy diversity."""
+    if len(embeddings) == 0:
+        return embeddings, np.empty((0,), dtype=np.int64)
+
+    norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
+    embs = embeddings / np.maximum(norms, 1e-12)
+    order = np.argsort(-qualities)
+
+    selected_indices: list[int] = []
+    for idx in order:
+        if len(selected_indices) >= max_samples:
+            break
+        if not selected_indices:
+            selected_indices.append(int(idx))
+            continue
+        sims = embs[selected_indices] @ embs[idx]
+        if float(np.max(sims)) < diversity_cos_threshold:
+            selected_indices.append(int(idx))
+
+    if len(selected_indices) < min(max_samples, len(embs)):
+        remaining = [int(i) for i in order if int(i) not in selected_indices]
+        while remaining and len(selected_indices) < min(max_samples, len(embs)):
+            sel_mat = embs[selected_indices]
+            rem_mat = embs[remaining]
+            max_sims = np.max(rem_mat @ sel_mat.T, axis=1)
+            best_pos = int(np.argmin(max_sims))
+            if len(selected_indices) >= 5 and float(max_sims[best_pos]) > 0.985:
+                break
+            selected_indices.append(remaining.pop(best_pos))
+
+    sel_idx_arr = np.array(selected_indices, dtype=np.int64)
+    return embs[sel_idx_arr].astype(np.float32), sel_idx_arr
+
+
 class FaceDatabase:
     """Manages SQLite tables and local .npy face embeddings."""
 
@@ -290,15 +330,6 @@ class FaceDatabase:
             rows = conn.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
             return [self._row_to_user(r) for r in rows]
 
-    def list_users_created_on(self, date_str: str) -> list[UserRecord]:
-        """Return users newly stored on `date_str` (YYYY-MM-DD)."""
-        with self._lock, contextlib.closing(self._connect()) as conn:
-            rows = conn.execute(
-                "SELECT * FROM users WHERE created_at LIKE ? ORDER BY id ASC",
-                (f"{date_str}%",),
-            ).fetchall()
-            return [self._row_to_user(r) for r in rows]
-
     def count_users(self) -> int:
         with self._lock, contextlib.closing(self._connect()) as conn:
             row = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()
@@ -337,65 +368,171 @@ class FaceDatabase:
                     user_map[key] = rec
         return gallery, user_map
 
-    def register_new_person(
+    def enroll_user(
         self,
+        full_name: str,
         embeddings: np.ndarray,
-        avg_quality: float,
-        source_type: str = "rtsp",
+        qualities: np.ndarray,
+        user_id: int | None = None,
+        email: str = "",
+        phone: str = "",
+        status: bool = True,
+        face_status: bool = True,
+        source_type: str = "video",
         thumbnail: np.ndarray | None = None,
-        full_name: str | None = None,
-        created_at: str | None = None,
+        mode: str = "replace",
     ) -> UserRecord:
-        """Store embeddings for a newly detected person in SQLite and .npy storage."""
+        """Create or update an enrolled user and store diverse L2-normalized embeddings."""
+        clean_name = " ".join((full_name or "").strip().split())
+        if not clean_name:
+            raise ValueError("fullName cannot be empty.")
+
         embs = np.asarray(embeddings, dtype=np.float32)
         if embs.ndim == 1:
             embs = embs.reshape(1, -1)
-        now_iso = created_at or _now_iso()
+        if embs.ndim != 2 or embs.shape[0] == 0:
+            raise ValueError("At least one valid face embedding is required.")
+
+        quals = np.asarray(qualities, dtype=np.float32).reshape(-1)
+        if len(quals) != len(embs):
+            quals = np.full((len(embs),), 0.75, dtype=np.float32)
+
+        enroll_cfg = self.config.server.enrollment
+        final_embs, sel_idx = select_diverse_embeddings(
+            embs,
+            quals,
+            max_samples=max(1, int(enroll_cfg.max_samples)),
+            diversity_cos_threshold=float(enroll_cfg.diversity_cos_threshold),
+        )
+        avg_conf = float(np.mean(quals[sel_idx]))
+        now_iso = _now_iso()
+        clean_email = (email or "").strip()
+        clean_phone = (phone or "").strip()
 
         with self._lock, contextlib.closing(self._connect()) as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO users (
-                    fullName, email, phone, status, faceStatus,
-                    source_type, sample_count, avg_quality,
-                    embedding_path, thumbnail_path, created_at, updated_at
-                ) VALUES (?, '', '', 1, 1, ?, ?, ?, '', NULL, ?, ?)
-                """,
-                (
-                    full_name or "Person",
-                    source_type,
-                    int(len(embs)),
-                    float(avg_quality),
-                    now_iso,
-                    now_iso,
-                ),
-            )
-            person_id = int(cur.lastrowid)
-            assigned_name = full_name or f"Person_{person_id}"
+            existing_row = None
+            if user_id is not None:
+                existing_row = conn.execute(
+                    "SELECT * FROM users WHERE id = ?", (int(user_id),)
+                ).fetchone()
+            elif clean_email:
+                existing_row = conn.execute(
+                    "SELECT * FROM users WHERE email = ? COLLATE NOCASE LIMIT 1",
+                    (clean_email,),
+                ).fetchone()
+
+            if existing_row is None:
+                if user_id is not None:
+                    conn.execute(
+                        """
+                        INSERT INTO users (
+                            id, fullName, email, phone, status, faceStatus,
+                            source_type, sample_count, avg_quality,
+                            embedding_path, thumbnail_path, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, ?, ?)
+                        """,
+                        (
+                            int(user_id),
+                            clean_name,
+                            clean_email,
+                            clean_phone,
+                            1 if status else 0,
+                            1 if face_status else 0,
+                            source_type,
+                            int(len(final_embs)),
+                            avg_conf,
+                            now_iso,
+                            now_iso,
+                        ),
+                    )
+                    person_id = int(user_id)
+                else:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO users (
+                            fullName, email, phone, status, faceStatus,
+                            source_type, sample_count, avg_quality,
+                            embedding_path, thumbnail_path, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', NULL, ?, ?)
+                        """,
+                        (
+                            clean_name,
+                            clean_email,
+                            clean_phone,
+                            1 if status else 0,
+                            1 if face_status else 0,
+                            source_type,
+                            int(len(final_embs)),
+                            avg_conf,
+                            now_iso,
+                            now_iso,
+                        ),
+                    )
+                    person_id = int(cur.lastrowid)
+            else:
+                person_id = int(existing_row["id"])
+                old_emb_path = self._resolve_embedding_path(
+                    existing_row["embedding_path"], person_id
+                )
+                if mode == "append" and old_emb_path.exists():
+                    old_embs = np.load(old_emb_path).astype(np.float32)
+                    if old_embs.ndim == 1:
+                        old_embs = old_embs.reshape(1, -1)
+                    if old_embs.shape[1] == embs.shape[1] and len(old_embs) > 0:
+                        old_q = np.full(
+                            (len(old_embs),), float(existing_row["avg_quality"]), dtype=np.float32
+                        )
+                        combined_embs = np.vstack([old_embs, embs])
+                        combined_q = np.concatenate([old_q, quals])
+                        final_embs, sel_idx = select_diverse_embeddings(
+                            combined_embs,
+                            combined_q,
+                            max_samples=max(1, int(enroll_cfg.max_samples)),
+                            diversity_cos_threshold=float(enroll_cfg.diversity_cos_threshold),
+                        )
+                        avg_conf = float(np.mean(combined_q[sel_idx]))
 
             assert self.config.paths.embeddings_dir is not None
             emb_path = self.config.paths.embeddings_dir / f"person_{person_id}.npy"
-            np.save(emb_path, embs)
+            np.save(emb_path, final_embs.astype(np.float32))
 
-            thumb_path: Path | None = None
+            thumb_path_str = existing_row["thumbnail_path"] if existing_row else None
             if thumbnail is not None and thumbnail.size > 0:
                 assert self.config.paths.thumbnails_dir is not None
                 thumb_path = self.config.paths.thumbnails_dir / f"person_{person_id}.jpg"
                 cv2.imwrite(str(thumb_path), thumbnail)
+                thumb_path_str = str(thumb_path)
 
-            conn.execute(
-                """
-                UPDATE users
-                SET fullName = ?, embedding_path = ?, thumbnail_path = ?
-                WHERE id = ?
-                """,
-                (
-                    assigned_name,
-                    str(emb_path),
-                    str(thumb_path) if thumb_path else None,
-                    person_id,
-                ),
-            )
+            if existing_row is not None:
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET fullName = ?, email = ?, phone = ?, status = ?, faceStatus = ?,
+                        source_type = ?, sample_count = ?, avg_quality = ?,
+                        embedding_path = ?, thumbnail_path = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        clean_name,
+                        clean_email or str(existing_row["email"]),
+                        clean_phone or str(existing_row["phone"]),
+                        1 if status else 0,
+                        1 if face_status else 0,
+                        source_type,
+                        int(len(final_embs)),
+                        avg_conf,
+                        str(emb_path),
+                        thumb_path_str,
+                        now_iso,
+                        person_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    "UPDATE users SET embedding_path = ?, thumbnail_path = ? WHERE id = ?",
+                    (str(emb_path), thumb_path_str, person_id),
+                )
+
             conn.commit()
             row = conn.execute("SELECT * FROM users WHERE id = ?", (person_id,)).fetchone()
             return self._row_to_user(row)
