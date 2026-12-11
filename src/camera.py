@@ -15,6 +15,7 @@ from src.logger import logger
 
 
 log = logger["info"]
+debug_log = logger["debug"]
 
 
 @dataclass(slots=True)
@@ -207,8 +208,14 @@ class VideoStreamReader:
             except Exception as exc:
                 self._connected = False
                 self._last_error = str(exc)
-                log.warning(
+                log.error(
                     f"[CAMERA] Disconnected | camera={self.config.camera_id} reason=\"{exc}\" retry_in={backoff:.1f}s"
+                )
+                debug_log.debug(
+                    "[CAMERA] Reconnect backoff | camera=%s failures=%d next_delay=%.1fs",
+                    self.config.camera_id,
+                    self._reconnect_count,
+                    backoff,
                 )
             finally:
                 self._connected = False

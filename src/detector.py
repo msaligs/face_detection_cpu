@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import threading
 
 import cv2
 import numpy as np
@@ -19,8 +20,24 @@ class DetectedFace:
     raw_row: np.ndarray  # float32 (15,) scaled to original frame coordinates
 
 
+def resize_for_inference(frame: np.ndarray, max_dim: int) -> np.ndarray:
+    """Downscale frame proportionally when largest dimension exceeds max_dim."""
+    if max_dim <= 0:
+        return frame
+    h, w = frame.shape[:2]
+    largest = max(h, w)
+    if largest <= max_dim:
+        return frame
+    scale = float(max_dim) / float(largest)
+    return cv2.resize(
+        frame,
+        (max(64, int(round(w * scale))), max(64, int(round(h * scale)))),
+        interpolation=cv2.INTER_AREA,
+    )
+
+
 class YuNetDetector:
-    """Wrapper around cv2.FaceDetectorYN forced to CPU execution."""
+    """Thread-safe wrapper around cv2.FaceDetectorYN forced to CPU execution."""
 
     def __init__(
         self,
@@ -37,6 +54,7 @@ class YuNetDetector:
 
         self.input_scale = float(np.clip(input_scale, 0.25, 1.0))
         self._current_input_size = input_size
+        self._lock = threading.Lock()
         self._detector = cv2.FaceDetectorYN.create(
             model=str(self.model_path),
             config="",
@@ -66,11 +84,12 @@ class YuNetDetector:
             scale_x = 1.0
             scale_y = 1.0
 
-        if (det_w, det_h) != self._current_input_size:
-            self._detector.setInputSize((det_w, det_h))
-            self._current_input_size = (det_w, det_h)
+        with self._lock:
+            if (det_w, det_h) != self._current_input_size:
+                self._detector.setInputSize((det_w, det_h))
+                self._current_input_size = (det_w, det_h)
 
-        _, raw_faces = self._detector.detect(det_img)
+            _, raw_faces = self._detector.detect(det_img)
         if raw_faces is None or len(raw_faces) == 0:
             return []
 

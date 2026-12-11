@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from src.config import QualityConfig
+from src.config import EnrollmentConfig, QualityConfig
 from src.detector import DetectedFace
 
 
@@ -26,7 +26,7 @@ class QualityReport:
 def assess_face_quality(
     frame: np.ndarray,
     face: DetectedFace,
-    config: QualityConfig,
+    config: QualityConfig | EnrollmentConfig,
 ) -> QualityReport:
     """Check detection confidence, face size, landmarks, pose, brightness, and sharpness."""
     h, w = frame.shape[:2]
@@ -49,7 +49,7 @@ def assess_face_quality(
     ):
         return QualityReport(False, 0.1, 0.0, 0.0, face_size, "Face clipped at edge")
 
-    if config.check_pose:
+    if isinstance(config, QualityConfig) and config.check_pose:
         right_eye, left_eye, nose = lm[0], lm[1], lm[2]
         eye_dx = float(abs(left_eye[0] - right_eye[0]))
         eye_dy = float(abs(left_eye[1] - right_eye[1]))

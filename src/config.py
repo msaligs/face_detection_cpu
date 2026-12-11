@@ -1,4 +1,4 @@
-""" configuration loader """
+"""Strict YAML-only configuration loader (single source of truth, zero env/fallback overrides)."""
 
 from __future__ import annotations
 
@@ -9,8 +9,11 @@ from typing import Any
 import cv2
 import yaml
 
+from src.logger import logger
+
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+error_log = logger["error"]
 
 
 def _resolve_path(raw: str | Path, base_dir: Path) -> Path:
@@ -18,11 +21,28 @@ def _resolve_path(raw: str | Path, base_dir: Path) -> Path:
     return p if p.is_absolute() else (base_dir / p).resolve()
 
 
-def _merge(cls: type[Any], raw: dict[str, Any] | None) -> Any:
-    if not raw:
-        return cls()
-    valid = {f.name for f in fields(cls)}
-    return cls(**{k: v for k, v in raw.items() if k in valid})
+def _strict_build(cls: type[Any], raw: Any, section_name: str, skip_fields: set[str] | None = None) -> Any:
+    """Build dataclass strictly from YAML mapping, rejecting missing or unknown keys."""
+    if not isinstance(raw, dict):
+        msg = f"Config section '{section_name}' is missing or not a mapping."
+        error_log.error("[CONFIG] %s", msg)
+        raise ValueError(msg)
+
+    allowed = {f.name for f in fields(cls)} - (skip_fields or set())
+    provided = set(raw.keys())
+    missing = sorted(allowed - provided)
+    if missing:
+        msg = f"Config section '{section_name}' is missing required key(s): {', '.join(missing)}"
+        error_log.error("[CONFIG] %s", msg)
+        raise ValueError(msg)
+
+    unknown = sorted(provided - allowed)
+    if unknown:
+        msg = f"Config section '{section_name}' has unknown key(s): {', '.join(unknown)}"
+        error_log.error("[CONFIG] %s", msg)
+        raise ValueError(msg)
+
+    return cls(**{k: raw[k] for k in allowed})
 
 
 @dataclass
@@ -30,9 +50,18 @@ class PathsConfig:
     data_dir: Path = PROJECT_ROOT / "data"
     yunet_model: Path = PROJECT_ROOT / "models" / "face_detection_yunet_2023mar.onnx"
     sface_model: Path = PROJECT_ROOT / "models" / "face_recognition_sface_2021dec.onnx"
-    db_path: Path | None = None
-    embeddings_dir: Path | None = None
-    thumbnails_dir: Path | None = None
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "face_db.sqlite"
+
+    @property
+    def embeddings_dir(self) -> Path:
+        return self.data_dir / "embeddings"
+
+    @property
+    def thumbnails_dir(self) -> Path:
+        return self.data_dir / "thumbnails"
 
 
 @dataclass
@@ -47,12 +76,11 @@ class CameraConfig:
     read_timeout_seconds: float = 5.0
     max_read_failures: int = 5
     max_frame_age_seconds: float = 2.5
-    max_inference_dim: int = 960
+    max_inference_dim: int = 1280
     use_grab_skip: bool = True
 
     @property
     def source(self) -> str | int:
-        """Return RTSP URL if provided, otherwise fallback to local webcam index."""
         url = (self.rtsp_url or "").strip()
         return url if url else int(self.webcam_index)
 
@@ -75,7 +103,7 @@ class ROIConfig:
 
 @dataclass
 class DetectionConfig:
-    conf_threshold: float = 0.72
+    conf_threshold: float = 0.76
     nms_threshold: float = 0.30
     top_k: int = 5000
     input_scale: float = 1.0
@@ -83,9 +111,9 @@ class DetectionConfig:
 
 @dataclass
 class TrackingConfig:
-    max_missed_frames: int = 3
-    iou_threshold: float = 0.15
-    max_centroid_distance: float = 2.2
+    max_missed_frames: int = 5
+    iou_threshold: float = 0.12
+    max_centroid_distance: float = 2.5
     iou_weight: float = 0.45
     distance_weight: float = 0.55
     velocity_damping: float = 0.6
@@ -94,14 +122,13 @@ class TrackingConfig:
 @dataclass
 class RecognitionConfig:
     architecture: str = "sface"
-    model_path: Path | None = None
     embedding_dim: int = 128
     similarity_threshold: float = 0.38
-    strong_threshold: float = 0.48
-    margin_threshold: float = 0.02
+    strong_threshold: float = 0.46
+    margin_threshold: float = 0.03
     top_k_embeddings: int = 3
     confirm_hits: int = 2
-    confirm_window: int = 4
+    confirm_window: int = 5
     unknown_confirm_attempts: int = 2
     unknown_retry_cooldown: float = 5.0
     quality_improvement_margin: float = 0.15
@@ -110,12 +137,12 @@ class RecognitionConfig:
 
 @dataclass
 class QualityConfig:
-    min_face_size: int = 44
-    min_det_score: float = 0.72
-    min_sharpness: float = 25.0
-    min_brightness: float = 25.0
+    min_face_size: int = 28
+    min_det_score: float = 0.76
+    min_sharpness: float = 18.0
+    min_brightness: float = 18.0
     max_brightness: float = 235.0
-    check_pose: bool = True
+    check_pose: bool = False
 
 
 @dataclass
@@ -132,7 +159,7 @@ class ScheduleConfig:
 
 @dataclass
 class APIPayloadConfig:
-    timestamp_format: str = "utc"  # "utc" (2026-12-07T03:45:00Z) or "local"
+    timestamp_format: str = "utc"
     include_image: bool = True
     image_jpeg_quality: int = 85
     fields: dict[str, str] = field(
@@ -189,16 +216,14 @@ class ServerConfig:
     enabled: bool = False
     host: str = "0.0.0.0"
     port: int = 8000
-    allowed_origins: list[str] = field(
-        default_factory=lambda: ["https://staging-api.rastaa.ai"]
-    )
+    allowed_origins: list[str] = field(default_factory=lambda: ["https://*.rastaa.ai"])
     require_origin: bool = False
     enrollment: EnrollmentConfig = field(default_factory=EnrollmentConfig)
 
 
 @dataclass
 class AppConfig:
-    """Single source of truth for all application settings."""
+    """Single source of truth for all application settings loaded from config.yaml."""
 
     paths: PathsConfig = field(default_factory=PathsConfig)
     camera: CameraConfig = field(default_factory=CameraConfig)
@@ -217,90 +242,91 @@ class AppConfig:
         self.paths.yunet_model = Path(self.paths.yunet_model)
         self.paths.sface_model = Path(self.paths.sface_model)
 
-        if self.paths.db_path is None:
-            self.paths.db_path = self.paths.data_dir / "face_db.sqlite"
-        else:
-            self.paths.db_path = Path(self.paths.db_path)
-
-        if self.paths.embeddings_dir is None:
-            self.paths.embeddings_dir = self.paths.data_dir / "embeddings"
-        else:
-            self.paths.embeddings_dir = Path(self.paths.embeddings_dir)
-
-        if self.paths.thumbnails_dir is None:
-            self.paths.thumbnails_dir = self.paths.data_dir / "thumbnails"
-        else:
-            self.paths.thumbnails_dir = Path(self.paths.thumbnails_dir)
-
-        if self.recognition.model_path is None:
-            self.recognition.model_path = self.paths.sface_model
-        else:
-            self.recognition.model_path = Path(self.recognition.model_path)
-
     def ensure_dirs(self) -> None:
         self.paths.data_dir.mkdir(parents=True, exist_ok=True)
-        assert self.paths.embeddings_dir is not None and self.paths.thumbnails_dir is not None
         self.paths.embeddings_dir.mkdir(parents=True, exist_ok=True)
         self.paths.thumbnails_dir.mkdir(parents=True, exist_ok=True)
 
     def apply_opencv_threading(self) -> None:
-        try:
-            cv2.ocl.setUseOpenCL(bool(self.opencv.use_opencl))
-        except Exception:
-            pass
+        cv2.ocl.setUseOpenCL(bool(self.opencv.use_opencl))
         if self.opencv.num_threads > 0:
             cv2.setNumThreads(int(self.opencv.num_threads))
 
     @classmethod
-    def from_yaml(cls, path: str | Path = "config.yaml") -> "AppConfig":
+    def from_yaml(cls, path: str | Path) -> "AppConfig":
+        
         cfg_path = Path(path).resolve()
         if not cfg_path.exists():
-            raise FileNotFoundError(f"Configuration file not found: {cfg_path}")
+            msg = f"Configuration file not found: {cfg_path}"
+            error_log.error("[CONFIG] %s", msg)
+            raise FileNotFoundError(msg)
 
         with cfg_path.open("r", encoding="utf-8") as fh:
-            raw = yaml.safe_load(fh) or {}
+            raw = yaml.safe_load(fh)
 
         if not isinstance(raw, dict):
-            raise ValueError(f"YAML root must be a mapping: {cfg_path}")
+            msg = f"YAML root must be a mapping: {cfg_path}"
+            error_log.error("[CONFIG] %s", msg)
+            raise ValueError(msg)
+
+        expected_sections = {f.name for f in fields(cls)}
+        unknown_sections = sorted(set(raw.keys()) - expected_sections)
+        missing_sections = sorted(expected_sections - set(raw.keys()))
+        if missing_sections or unknown_sections:
+            msg = (
+                f"Invalid top-level config sections in {cfg_path}: "
+                f"missing={missing_sections} unknown={unknown_sections}"
+            )
+            error_log.error("[CONFIG] %s", msg)
+            raise ValueError(msg)
 
         base_dir = cfg_path.parent
-        paths_cfg = _merge(PathsConfig, raw.get("paths"))
+        paths_cfg = _strict_build(PathsConfig, raw["paths"], "paths")
         paths_cfg.data_dir = _resolve_path(paths_cfg.data_dir, base_dir)
         paths_cfg.yunet_model = _resolve_path(paths_cfg.yunet_model, base_dir)
         paths_cfg.sface_model = _resolve_path(paths_cfg.sface_model, base_dir)
-        if paths_cfg.db_path is not None:
-            paths_cfg.db_path = _resolve_path(paths_cfg.db_path, base_dir)
-        if paths_cfg.embeddings_dir is not None:
-            paths_cfg.embeddings_dir = _resolve_path(paths_cfg.embeddings_dir, base_dir)
-        if paths_cfg.thumbnails_dir is not None:
-            paths_cfg.thumbnails_dir = _resolve_path(paths_cfg.thumbnails_dir, base_dir)
 
-        rec_cfg = _merge(RecognitionConfig, raw.get("recognition"))
-        if rec_cfg.model_path is not None:
-            rec_cfg.model_path = _resolve_path(rec_cfg.model_path, base_dir)
+        raw_api = raw["api"]
+        if not isinstance(raw_api, dict):
+            raise ValueError("Config section 'api' must be a mapping.")
+        payload_cfg = _strict_build(APIPayloadConfig, raw_api.get("payload"), "api.payload")
+        api_cfg = _strict_build(
+            APIConfig,
+            {k: v for k, v in raw_api.items() if k != "payload"},
+            "api",
+            skip_fields={"payload"},
+        )
+        # Validate missing 'payload' key explicitly since we popped/filtered it above
+        if "payload" not in raw_api:
+            raise ValueError("Config section 'api' is missing required key(s): payload")
+        api_cfg.payload = payload_cfg
 
-        raw_api = dict(raw.get("api") or {})
-        raw_payload = raw_api.pop("payload", None)
-        api_cfg = _merge(APIConfig, raw_api)
-        if isinstance(raw_payload, dict):
-            api_cfg.payload = _merge(APIPayloadConfig, raw_payload)
-
-        raw_server = dict(raw.get("server") or {})
-        raw_enroll = raw_server.pop("enrollment", None)
-        server_cfg = _merge(ServerConfig, raw_server)
-        if isinstance(raw_enroll, dict):
-            server_cfg.enrollment = _merge(EnrollmentConfig, raw_enroll)
+        raw_server = raw["server"]
+        if not isinstance(raw_server, dict):
+            raise ValueError("Config section 'server' must be a mapping.")
+        enroll_cfg = _strict_build(
+            EnrollmentConfig, raw_server.get("enrollment"), "server.enrollment"
+        )
+        server_cfg = _strict_build(
+            ServerConfig,
+            {k: v for k, v in raw_server.items() if k != "enrollment"},
+            "server",
+            skip_fields={"enrollment"},
+        )
+        if "enrollment" not in raw_server:
+            raise ValueError("Config section 'server' is missing required key(s): enrollment")
+        server_cfg.enrollment = enroll_cfg
 
         return cls(
             paths=paths_cfg,
-            camera=_merge(CameraConfig, raw.get("camera")),
-            roi=_merge(ROIConfig, raw.get("roi")),
-            detection=_merge(DetectionConfig, raw.get("detection")),
-            tracking=_merge(TrackingConfig, raw.get("tracking")),
-            recognition=rec_cfg,
-            quality=_merge(QualityConfig, raw.get("quality")),
-            schedule=_merge(ScheduleConfig, raw.get("schedule")),
+            camera=_strict_build(CameraConfig, raw["camera"], "camera"),
+            roi=_strict_build(ROIConfig, raw["roi"], "roi"),
+            detection=_strict_build(DetectionConfig, raw["detection"], "detection"),
+            tracking=_strict_build(TrackingConfig, raw["tracking"], "tracking"),
+            recognition=_strict_build(RecognitionConfig, raw["recognition"], "recognition"),
+            quality=_strict_build(QualityConfig, raw["quality"], "quality"),
+            schedule=_strict_build(ScheduleConfig, raw["schedule"], "schedule"),
             api=api_cfg,
-            opencv=_merge(OpenCVConfig, raw.get("opencv")),
+            opencv=_strict_build(OpenCVConfig, raw["opencv"], "opencv"),
             server=server_cfg,
         )

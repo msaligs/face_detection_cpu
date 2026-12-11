@@ -1,4 +1,4 @@
-"""Unit and loopback HTTP tests for async SQLite outbox delivery and retries."""
+"""Unit and loopback HTTP tests for async auth_logs API delivery and retries."""
 
 from __future__ import annotations
 
@@ -23,26 +23,29 @@ class TestAPIOutboxWorker(unittest.TestCase):
         self.cfg = AppConfig(paths=PathsConfig(data_dir=Path(self._tmp.name)))
         self.db = FaceDatabase(self.cfg)
         self.user = self.db.enroll_user(
+            user_id="7154",
+            hub_id="4979",
             full_name="Bob Outbox",
+            email="bob@example.com",
+            phone="8888888888",
             embeddings=np.ones((3, 128), dtype=np.float32),
             qualities=np.array([0.85, 0.85, 0.85], dtype=np.float32),
-            source_type="video",
         )
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
     def _enqueue_one(self, date_str: str = "2026-12-07") -> str:
-        res = self.db.mark_daily_attendance(
-            user_id=self.user.id,
-            full_name=self.user.fullName,
-            attendance_date=date_str,
-            marked_at=f"{date_str}T09:00:00+05:30",
-            auth_time="09:00:00",
+        res = self.db.mark_attendance(
+            user_id=self.user.user_id,
+            hub_id=self.user.hub_id,
+            full_name=self.user.full_name,
+            auth_date=date_str,
+            timestamp=f"{date_str}T09:00:00+05:30",
             camera_id="cam-01",
             similarity=0.68,
-            endpoint_url="http://127.0.0.1:9999/attendance",
-            max_attempts=3,
+            user_email=self.user.email,
+            user_phone=self.user.phone,
         )
         return res.record.idempotency_key
 
@@ -62,7 +65,7 @@ class TestAPIOutboxWorker(unittest.TestCase):
         worker_off.start()
         self.assertFalse(worker_off.is_running)
         self.assertEqual(worker_off.process_batch(), 0)
-        self.assertEqual(self.db.get_outbox_summary()["pending"], 1)
+        self.assertEqual(self.db.get_api_delivery_summary()["pending"], 1)
 
         worker_on = APIOutboxWorker(
             self.db,
@@ -71,7 +74,7 @@ class TestAPIOutboxWorker(unittest.TestCase):
         )
         self.assertEqual(worker_on.process_batch(), 1)
         self.assertEqual(sent[0]["Idempotency-Key"], key)
-        self.assertEqual(self.db.get_outbox_summary()["delivered"], 1)
+        self.assertEqual(self.db.get_api_delivery_summary()["delivered"], 1)
 
     def test_retry_exponential_backoff_and_dead_letter(self) -> None:
         self._enqueue_one()
@@ -100,7 +103,7 @@ class TestAPIOutboxWorker(unittest.TestCase):
         self.assertEqual(worker.process_batch(now_epoch=time.time() + 1.0), 1)
         time.sleep(0.15)
         self.assertEqual(worker.process_batch(now_epoch=time.time() + 1.0), 1)
-        self.assertEqual(self.db.get_outbox_summary()["delivered"], 1)
+        self.assertEqual(self.db.get_api_delivery_summary()["delivered"], 1)
         self.assertEqual(attempts, 3)
 
         self._enqueue_one("2026-12-08")
@@ -110,12 +113,12 @@ class TestAPIOutboxWorker(unittest.TestCase):
             sender=lambda *a: DeliveryResponse(False, 400, False, "Bad Request"),
         )
         worker_bad.process_batch(now_epoch=time.time() + 1.0)
-        self.assertEqual(self.db.get_outbox_summary()["dead_letter"], 1)
+        self.assertEqual(self.db.get_api_delivery_summary()["dead_letter"], 1)
 
     def test_recover_inflight_and_real_http_delivery(self) -> None:
         idem_key = self._enqueue_one()
-        self.assertEqual(len(self.db.claim_pending_outbox(time.time() + 1.0, limit=5)), 1)
-        self.assertEqual(self.db.get_outbox_summary()["in_flight"], 1)
+        self.assertEqual(len(self.db.claim_pending_auth_api(time.time() + 1.0, limit=5)), 1)
+        self.assertEqual(self.db.get_api_delivery_summary()["in_flight"], 1)
 
         received: list[tuple[str, dict]] = []
 
@@ -147,25 +150,27 @@ class TestAPIOutboxWorker(unittest.TestCase):
             )
             worker.start()
             deadline = time.time() + 3.0
-            while time.time() < deadline and self.db.get_outbox_summary()["delivered"] != 1:
+            while time.time() < deadline and self.db.get_api_delivery_summary()["delivered"] != 1:
                 time.sleep(0.05)
             worker.stop()
         finally:
             server.shutdown()
             server.server_close()
 
-        self.assertEqual(self.db.get_outbox_summary()["delivered"], 1)
+        self.assertEqual(self.db.get_api_delivery_summary()["delivered"], 1)
         self.assertEqual(received[0][0], idem_key)
 
     def test_configurable_payload_and_custom_headers(self) -> None:
-        res = self.db.mark_daily_attendance(
-            user_id=self.user.id,
-            full_name=self.user.fullName,
-            attendance_date="2026-12-07",
-            marked_at="2026-12-07T09:15:00+05:30",
-            auth_time="09:15:00",
+        res = self.db.mark_attendance(
+            user_id=self.user.user_id,
+            hub_id=self.user.hub_id,
+            full_name=self.user.full_name,
+            auth_date="2026-12-07",
+            timestamp="2026-12-07T09:15:00+05:30",
             camera_id="cam-01",
             similarity=0.80,
+            user_email=self.user.email,
+            user_phone=self.user.phone,
             image_base64="/9j/testbase64",
         )
         self.assertTrue(res.created)
@@ -195,7 +200,7 @@ class TestAPIOutboxWorker(unittest.TestCase):
         self.assertEqual(
             body,
             {
-                "userId": self.user.id,
+                "userId": 7154,
                 "timestamp": "2026-12-07T03:45:00Z",
                 "image": "/9j/testbase64",
             },
@@ -205,17 +210,24 @@ class TestAPIOutboxWorker(unittest.TestCase):
         self.db.config.api.payload = APIPayloadConfig(
             timestamp_format="local",
             include_image=False,
-            fields={"employeeId": "user_id", "markedAt": "timestamp", "cam": "camera_id", "image": "image_base64"},
+            fields={
+                "employeeId": "user_id",
+                "markedAt": "timestamp",
+                "cam": "camera_id",
+                "image": "image_base64",
+            },
             extra_fields={"source": "edge"},
         )
-        self.db.mark_daily_attendance(
-            user_id=self.user.id,
-            full_name=self.user.fullName,
-            attendance_date="2026-12-08",
-            marked_at="2026-12-08T09:15:00+05:30",
-            auth_time="09:15:00",
+        self.db.mark_attendance(
+            user_id=self.user.user_id,
+            hub_id=self.user.hub_id,
+            full_name=self.user.full_name,
+            auth_date="2026-12-08",
+            timestamp="2026-12-08T09:15:00+05:30",
             camera_id="cam-01",
             similarity=0.80,
+            user_email=self.user.email,
+            user_phone=self.user.phone,
             image_base64="/9j/ignored",
         )
         self.assertEqual(worker.process_batch(), 1)
@@ -223,7 +235,7 @@ class TestAPIOutboxWorker(unittest.TestCase):
         self.assertEqual(
             body2,
             {
-                "employeeId": self.user.id,
+                "employeeId": 7154,
                 "markedAt": "2026-12-08T09:15:00+05:30",
                 "cam": "cam-01",
                 "source": "edge",

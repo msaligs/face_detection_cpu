@@ -1,15 +1,18 @@
-"""End-to-end tests for YAML config, RTSP/webcam fallback, auto-registration, and daily attendance."""
+"""End-to-end tests for strict YAML config, camera fallback, loggers, and daily attendance."""
 
 from __future__ import annotations
 
 from datetime import datetime
+import json
 from pathlib import Path
 import tempfile
+import threading
 import time
 import unittest
 from zoneinfo import ZoneInfo
 
 import numpy as np
+import yaml
 
 from src.attendance import AttendanceSystem
 from src.camera import VideoStreamReader
@@ -24,6 +27,7 @@ from src.config import (
 )
 from src.database import FaceDatabase
 from src.detector import DetectedFace
+from src.logger import logger
 from src.recognizer import BaseFaceRecognizer
 from src.scheduler import OperatingScheduler
 
@@ -125,7 +129,7 @@ def _det_at(x: float, y: float, w: float = 80.0, h: float = 80.0) -> DetectedFac
 
 
 class TestAttendanceSystem(unittest.TestCase):
-    def test_yaml_loading_and_camera_fallback(self) -> None:
+    def test_yaml_loading_and_strict_validation(self) -> None:
         root = Path(__file__).resolve().parent.parent
         cfg = AppConfig.from_yaml(root / "config.yaml")
         self.assertEqual(cfg.camera.source, 0)
@@ -137,6 +141,23 @@ class TestAttendanceSystem(unittest.TestCase):
         self.assertIsInstance(ex.api.endpoint_url, str)
         self.assertTrue(ex.camera.is_rtsp)
         self.assertTrue(str(ex.camera.source).startswith("rtsp://"))
+
+        self.assertEqual(set(logger.keys()), {"info", "face", "debug", "error"})
+
+        # Missing or unknown keys must fail strictly instead of falling back silently
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_yaml = Path(tmp) / "bad.yaml"
+            raw = yaml.safe_load((root / "config.yaml").read_text(encoding="utf-8"))
+            raw["recognition"]["unknown_typo_key"] = 123
+            bad_yaml.write_text(yaml.safe_dump(raw), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                AppConfig.from_yaml(bad_yaml)
+
+            del raw["recognition"]["unknown_typo_key"]
+            del raw["quality"]["min_sharpness"]
+            bad_yaml.write_text(yaml.safe_dump(raw), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                AppConfig.from_yaml(bad_yaml)
 
     def test_reader_latest_frame_and_reconnect(self) -> None:
         mock_cap = _MockCapture([_sharp_frame()], fail_until_attempt=1)
@@ -188,63 +209,55 @@ class TestAttendanceSystem(unittest.TestCase):
             )
             frame = _sharp_frame()
 
-            # Unknown face on RTSP must NOT be enrolled automatically
             out_unk = system.process_frame(frame, now_mono=1.0)
             self.assertEqual(out_unk.detections_total, 2)
             self.assertEqual(out_unk.detections_in_roi, 1)
             self.assertEqual(len(out_unk.newly_marked), 0)
             self.assertEqual(db.count_users(), 0)
 
-            # Enroll user (as POST /enroll/video does) and reload gallery
             emb = np.zeros((3, 128), dtype=np.float32)
             emb[:, 0] = 1.0
             enrolled = db.enroll_user(
+                user_id="7154",
+                hub_id="4979",
                 full_name="Alice Enrolled",
-                user_id=7154,
+                email="alice@example.com",
+                phone="9999999999",
                 embeddings=emb,
                 qualities=np.array([0.85, 0.88, 0.90], dtype=np.float32),
-                source_type="video",
             )
             system.reload_gallery()
             system.tracker.reset()
 
-            # Enrolled person detected -> marked once for today
             out1 = system.process_frame(frame, now_mono=2.0)
             self.assertEqual(len(out1.newly_marked), 1)
-            self.assertEqual(out1.newly_marked[0].record.user_id, enrolled.id)
+            self.assertEqual(out1.newly_marked[0].record.user_id, enrolled.user_id)
 
-            # Verify queued outbox payload contains userId, UTC timestamp, and JPEG base64 image
-            import json
-
-            outbox_items = db.claim_pending_outbox(now_epoch=time.time() + 1.0, limit=5)
-            self.assertEqual(len(outbox_items), 1)
-            payload = json.loads(outbox_items[0].payload_json)
+            pending = db.claim_pending_auth_api(now_epoch=time.time() + 1.0, limit=5)
+            self.assertEqual(len(pending), 1)
+            payload = json.loads(pending[0].api_payload)
             self.assertEqual(payload["userId"], 7154)
             self.assertEqual(payload["timestamp"], "2026-12-07T04:30:00Z")
             self.assertTrue(payload["image"].startswith("/9j/"))
-            db.recover_inflight_outbox()
+            db.recover_inflight_auth_api()
 
-            # Next frame: cached track -> 0 SFace calls, no duplicate attendance
             out2 = system.process_frame(frame, now_mono=3.0)
             self.assertEqual(out2.sface_calls, 0)
             self.assertEqual(len(out2.newly_marked), 0)
 
-            # Person leaves and re-enters on same day -> recognized, NOT duplicated
             system.tracker.reset()
             out3 = system.process_frame(frame, now_mono=10.0)
             self.assertEqual(out3.sface_calls, 1)
             self.assertEqual(len(out3.newly_marked), 0)
-            self.assertEqual(len(db.list_attendance(date="2026-12-07")), 1)
+            self.assertEqual(len(db.list_auth_logs(date="2026-12-07")), 1)
 
-            # Next day -> same person recognized -> marked once for new calendar day
             day_holder[0] = datetime(2026, 12, 8, 9, 30, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
             system.tracker.reset()
             out4 = system.process_frame(frame, now_mono=20.0)
             self.assertEqual(len(out4.newly_marked), 1)
-            self.assertEqual(out4.newly_marked[0].record.user_id, 7154)
-            self.assertEqual(len(db.list_attendance()), 2)
+            self.assertEqual(out4.newly_marked[0].record.user_id, "7154")
+            self.assertEqual(len(db.list_auth_logs()), 2)
 
-            # Short run() lifecycle check -> writes start/stop banners to both logs cleanly
             mock_cap = _MockCapture([frame])
             system.reader.stop()
             run_sys = AttendanceSystem(
@@ -276,11 +289,13 @@ class TestAttendanceSystem(unittest.TestCase):
             emb = np.zeros((3, 128), dtype=np.float32)
             emb[:, 0] = 1.0
             db.enroll_user(
+                user_id="7154",
+                hub_id="4979",
                 full_name="Alice Summary",
-                user_id=7154,
+                email="alice@example.com",
+                phone="9999999999",
                 embeddings=emb,
                 qualities=np.array([0.85, 0.88, 0.90], dtype=np.float32),
-                source_type="video",
             )
             det = _StubDetector([_det_at(120, 80, 80, 80)])
             rec = _StubRecognizer()
@@ -300,18 +315,17 @@ class TestAttendanceSystem(unittest.TestCase):
                 scheduler=sched,
                 capture_factory=mock_cap.factory,
             )
-            import threading
 
             t = threading.Thread(target=system.run, kwargs={"duration_seconds": 2.0}, daemon=True)
             t.start()
             deadline = time.time() + 1.5
-            while time.time() < deadline and not db.list_attendance(date="2026-12-07"):
+            while time.time() < deadline and not db.list_auth_logs(date="2026-12-07"):
                 time.sleep(0.02)
             is_open[0] = False
             time.sleep(0.25)
             system.stop()
             t.join(timeout=2.0)
-            self.assertEqual(len(db.list_attendance(date="2026-12-07")), 1)
+            self.assertEqual(len(db.list_auth_logs(date="2026-12-07")), 1)
 
 
 if __name__ == "__main__":

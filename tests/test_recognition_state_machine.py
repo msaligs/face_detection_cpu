@@ -89,7 +89,9 @@ class TestRecognitionStateMachine(unittest.TestCase):
             recognizer=rec,
             matcher=self._build_gallery(),
             rec_config=RecognitionConfig(similarity_threshold=0.38, strong_threshold=0.48),
-            quality_config=QualityConfig(min_face_size=40, min_sharpness=20.0),
+            quality_config=QualityConfig(
+                min_face_size=40, min_det_score=0.72, min_sharpness=20.0
+            ),
         )
         frame = _sharp_frame()
         track = _make_track()
@@ -137,7 +139,9 @@ class TestRecognitionStateMachine(unittest.TestCase):
                 confirm_hits=2,
                 confirm_window=4,
             ),
-            quality_config=QualityConfig(min_face_size=40, min_sharpness=20.0),
+            quality_config=QualityConfig(
+                min_face_size=40, min_det_score=0.72, min_sharpness=20.0
+            ),
         )
         frame = _sharp_frame()
         track = _make_track()
@@ -169,7 +173,9 @@ class TestRecognitionStateMachine(unittest.TestCase):
                 unknown_retry_cooldown=10.0,
                 quality_improvement_margin=0.15,
             ),
-            quality_config=QualityConfig(min_face_size=40, min_sharpness=20.0),
+            quality_config=QualityConfig(
+                min_face_size=40, min_det_score=0.72, min_sharpness=20.0
+            ),
         )
         frame = _sharp_frame()
         track = _make_track(size=55.0, score=0.75)

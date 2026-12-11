@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
+import threading
 from typing import Any, Callable
 
 import cv2
@@ -69,6 +70,7 @@ class SFaceRecognizer(BaseFaceRecognizer):
         if not self.model_path.exists():
             raise FileNotFoundError(f"SFace model not found: {self.model_path}")
 
+        self._lock = threading.Lock()
         self._recognizer = cv2.FaceRecognizerSF.create(
             model=str(self.model_path),
             config="",
@@ -78,11 +80,13 @@ class SFaceRecognizer(BaseFaceRecognizer):
 
     def align_crop(self, frame: np.ndarray, raw_face_row: np.ndarray) -> np.ndarray:
         """Align and crop a 112x112 face patch using YuNet landmarks."""
-        return self._recognizer.alignCrop(frame, raw_face_row)
+        with self._lock:
+            return self._recognizer.alignCrop(frame, raw_face_row)
 
     def extract_embedding_from_aligned(self, aligned_face: np.ndarray) -> np.ndarray:
         """Compute L2-normalized 128-D float32 embedding from an aligned 112x112 face."""
-        feat = self._recognizer.feature(aligned_face).reshape(-1).astype(np.float32)
+        with self._lock:
+            feat = self._recognizer.feature(aligned_face).reshape(-1).astype(np.float32)
         norm = float(np.linalg.norm(feat))
         if norm > 1e-12:
             feat /= norm
@@ -116,6 +120,7 @@ class ONNXEmbeddingRecognizer(BaseFaceRecognizer):
         self.scale = float(scale)
         self.swap_rb = bool(swap_rb)
 
+        self._lock = threading.Lock()
         self._net = cv2.dnn.readNetFromONNX(str(self.model_path))
         self._net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
         self._net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
@@ -153,8 +158,9 @@ class ONNXEmbeddingRecognizer(BaseFaceRecognizer):
             swapRB=self.swap_rb,
             crop=False,
         )
-        self._net.setInput(blob)
-        feat = self._net.forward().reshape(-1).astype(np.float32)
+        with self._lock:
+            self._net.setInput(blob)
+            feat = self._net.forward().reshape(-1).astype(np.float32)
         norm = float(np.linalg.norm(feat))
         if norm > 1e-12:
             feat /= norm

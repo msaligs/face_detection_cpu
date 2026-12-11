@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass, field
-from pathlib import Path
 import signal
 import threading
 import time
@@ -17,16 +16,17 @@ from src.api_outbox import APIOutboxWorker, SenderFn
 from src.camera import VideoStreamReader
 from src.config import AppConfig
 from src.database import AttendanceMarkResult, FaceDatabase, UserRecord
-from src.detector import YuNetDetector
+from src.detector import YuNetDetector, resize_for_inference
 from src.logger import logger
-from src.recognizer import BaseFaceRecognizer, GalleryMatcher, create_recognizer
+from src.recognizer import BaseFaceRecognizer, GalleryMatcher
 from src.roi import ROIFilter
 from src.scheduler import OperatingScheduler
-from src.tracker import CentroidIoUTracker, FaceTrack, TrackRecognitionController, TrackState
+from src.tracker import CentroidIoUTracker, TrackRecognitionController, TrackState
 
 
 app_log = logger["info"]
 face_log = logger["face"]
+debug_log = logger["debug"]
 
 
 def _log_both_banner(char: str, lines: list[str]) -> None:
@@ -39,57 +39,35 @@ def _log_both_banner(char: str, lines: list[str]) -> None:
         target.info(border)
 
 
-def _fit_frame_max_dim(frame: np.ndarray, max_dim: int) -> np.ndarray:
-    if max_dim <= 0:
-        return frame
-    h, w = frame.shape[:2]
-    largest = max(h, w)
-    if largest <= max_dim:
-        return frame
-    scale = float(max_dim) / float(largest)
-    return cv2.resize(
-        frame,
-        (max(64, int(round(w * scale))), max(64, int(round(h * scale)))),
-        interpolation=cv2.INTER_AREA,
-    )
-
-
 def _encode_face_jpeg_base64(
     frame: np.ndarray,
     bbox: np.ndarray,
-    thumbnail_path: Path | None = None,
     jpeg_quality: int = 85,
 ) -> str:
-    """Encode a padded face crop from `frame` (or fallback thumbnail) as raw JPEG base64."""
+    """Encode a padded face crop from the processed frame as raw JPEG base64."""
+    if frame is None or frame.size == 0 or bbox is None or len(bbox) < 4:
+        return ""
     quality = max(10, min(100, int(jpeg_quality)))
-    if frame is not None and frame.size > 0 and bbox is not None and len(bbox) >= 4:
-        fh, fw = frame.shape[:2]
-        x, y, bw, bh = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
-        pad_x = 0.15 * bw
-        pad_y = 0.15 * bh
-        x1 = max(0, int(round(x - pad_x)))
-        y1 = max(0, int(round(y - pad_y)))
-        x2 = min(fw, int(round(x + bw + pad_x)))
-        y2 = min(fh, int(round(y + bh + pad_y)))
-        if x2 > x1 and y2 > y1:
-            crop = frame[y1:y2, x1:x2]
-            ok, buf = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, quality])
-            if ok:
-                return base64.b64encode(buf.tobytes()).decode("ascii")
-
-    if thumbnail_path is not None and thumbnail_path.exists():
-        try:
-            return base64.b64encode(thumbnail_path.read_bytes()).decode("ascii")
-        except OSError:
-            pass
-    return ""
+    fh, fw = frame.shape[:2]
+    x, y, bw, bh = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+    pad_x = 0.15 * bw
+    pad_y = 0.15 * bh
+    x1 = max(0, int(round(x - pad_x)))
+    y1 = max(0, int(round(y - pad_y)))
+    x2 = min(fw, int(round(x + bw + pad_x)))
+    y2 = min(fh, int(round(y + bh + pad_y)))
+    if x2 <= x1 or y2 <= y1:
+        debug_log.debug("[ATTENDANCE] Empty face crop bounds (%d,%d,%d,%d)", x1, y1, x2, y2)
+        return ""
+    ok, buf = cv2.imencode(".jpg", frame[y1:y2, x1:x2], [cv2.IMWRITE_JPEG_QUALITY, quality])
+    return base64.b64encode(buf.tobytes()).decode("ascii") if ok else ""
 
 
 @dataclass
 class FrameOutcome:
     """Result of processing one sampled frame."""
 
-    attendance_date: str
+    auth_date: str
     detections_total: int
     detections_in_roi: int
     active_tracks: int
@@ -100,14 +78,14 @@ class FrameOutcome:
 
 
 class AttendanceSystem:
-    """Orchestrates camera reading, YuNet detection, ROI, tracking, SFace, and attendance."""
+    """Orchestrates camera reading, YuNet detection, ROI, tracking, recognition, and attendance."""
 
     def __init__(
         self,
         config: AppConfig,
-        database: FaceDatabase | None = None,
-        detector: YuNetDetector | None = None,
-        recognizer: BaseFaceRecognizer | None = None,
+        database: FaceDatabase,
+        detector: YuNetDetector,
+        recognizer: BaseFaceRecognizer,
         scheduler: OperatingScheduler | None = None,
         capture_factory: Callable[[str | int], Any] | None = None,
         api_sender: SenderFn | None = None,
@@ -115,22 +93,10 @@ class AttendanceSystem:
         self.config = config
         self.config.apply_opencv_threading()
 
-        self.database = database or FaceDatabase(config)
+        self.database = database
+        self.detector = detector
+        self.recognizer = recognizer
         self.scheduler = scheduler or OperatingScheduler(config.schedule)
-
-        self.detector = detector or YuNetDetector(
-            model_path=config.paths.yunet_model,
-            input_size=(640, 480),
-            conf_threshold=config.detection.conf_threshold,
-            nms_threshold=config.detection.nms_threshold,
-            top_k=config.detection.top_k,
-            input_scale=config.detection.input_scale,
-        )
-        self.recognizer = recognizer or create_recognizer(
-            architecture=config.recognition.architecture,
-            model_path=config.recognition.model_path or config.paths.sface_model,
-            embedding_dim=config.recognition.embedding_dim,
-        )
 
         self.roi_filter = ROIFilter(config.roi)
         self.tracker = CentroidIoUTracker(config.tracking)
@@ -149,7 +115,7 @@ class AttendanceSystem:
         self.outbox = APIOutboxWorker(self.database, config.api, sender=api_sender)
 
         self._current_date = self.scheduler.today_str()
-        self._marked_today: set[int] = self.database.get_marked_user_ids_for_date(
+        self._marked_today: set[str] = self.database.get_marked_user_ids_for_date(
             self._current_date
         )
         self._frame_counter = 0
@@ -157,14 +123,13 @@ class AttendanceSystem:
         self._running = False
         self._stop_reason = "completed"
 
-        # Log-deduplication state so consecutive identical frames don't spam face_recognition.log
+        # Log-deduplication state so consecutive identical frames do not spam face_recognition.log
         self._last_detect_sig: tuple[int, int, int] | None = None
         self._known_tracks: dict[int, tuple[str | None, float]] = {}
         self._last_quality_reason: dict[int, str] = {}
         self._logged_already_marked_tracks: set[int] = set()
         self._logged_cooldown_tracks: set[int] = set()
 
-        # Per-operating-window counters for readable end-of-hours summary
         self._window_started_dt = self.scheduler.now()
         self._window_date = self._current_date
         self._window_frames = 0
@@ -185,9 +150,7 @@ class AttendanceSystem:
             self._user_map = user_map
             count = self.matcher.identity_count
             emb_count = self.matcher.embedding_count
-        app_log.info(
-            f"[APP] Gallery loaded | users={count} embeddings={emb_count}"
-        )
+        app_log.info("[APP] Gallery loaded | users=%d embeddings=%d", count, emb_count)
         return count
 
     def _sync_calendar_day(self, today: str) -> None:
@@ -198,7 +161,7 @@ class AttendanceSystem:
             self._logged_already_marked_tracks.clear()
             for tr in self.tracker.tracks:
                 tr.attendance_marked = False
-            app_log.info(f"[APP] Calendar day rollover | from={old_date} to={today}")
+            app_log.info("[APP] Calendar day rollover | from=%s to=%s", old_date, today)
 
     def _reset_window_stats(self, now_dt) -> None:
         self._window_started_dt = now_dt
@@ -211,11 +174,17 @@ class AttendanceSystem:
         self._window_dup_skips = 0
 
     def _log_business_summary(self, end_dt, heading: str) -> None:
-        """Write a clean, readable summary of attendance and API status to event_pp.log."""
+        """Write an operating-window attendance and API delivery summary to event_pp.log."""
         summary_date = self._window_date or self.scheduler.today_str(end_dt)
-        attendance_rows = list(reversed(self.database.list_attendance(date=summary_date, limit=500)))
+        auth_rows = list(
+            reversed(
+                self.database.list_auth_logs(
+                    date=summary_date, status="authenticated", limit=500
+                )
+            )
+        )
         total_users = self.database.count_users()
-        outbox = self.database.get_outbox_summary()
+        api_stats = self.database.get_api_delivery_summary()
 
         start_str = self._window_started_dt.strftime("%H:%M:%S")
         end_str = end_dt.strftime("%H:%M:%S %Z")
@@ -224,10 +193,10 @@ class AttendanceSystem:
         lines = [
             f"-------------------- {heading} ({summary_date}) --------------------",
             f"  Camera           : {self.config.camera.camera_id} | Active Window: {start_str} -> {end_str}",
-            f"  Attendance Marked: {len(attendance_rows)} person(s) | Enrolled gallery users: {total_users}",
+            f"  Attendance Marked: {len(auth_rows)} person(s) | Enrolled users: {total_users}",
         ]
-        for idx, rec in enumerate(attendance_rows, start=1):
-            t_part = rec.marked_at.split("T", 1)[1][:8] if "T" in rec.marked_at else rec.marked_at
+        for idx, rec in enumerate(auth_rows, start=1):
+            t_part = rec.timestamp.split("T", 1)[1][:8] if "T" in rec.timestamp else rec.timestamp
             lines.append(
                 f"    {idx}. {rec.full_name} (user_id={rec.user_id}) | time={t_part} | sim={rec.similarity:.2f}"
             )
@@ -238,8 +207,8 @@ class AttendanceSystem:
             f"quality_skips={self._window_quality_skips} | dup_skips={self._window_dup_skips}"
         )
         lines.append(
-            f"  API Outbox       : api={api_mode} | pending={outbox['pending']} delivered={outbox['delivered']} "
-            f"in_flight={outbox['in_flight']} dead_letter={outbox['dead_letter']}"
+            f"  API Delivery     : api={api_mode} | pending={api_stats['pending']} delivered={api_stats['delivered']} "
+            f"in_flight={api_stats['in_flight']} dead_letter={api_stats['dead_letter']}"
         )
         lines.append("-" * 72)
 
@@ -257,7 +226,7 @@ class AttendanceSystem:
     def process_frame(
         self, frame: np.ndarray, now_mono: float | None = None
     ) -> FrameOutcome:
-        """Detect, filter ROI, track, recognize/auto-register, and mark daily attendance."""
+        """Detect, filter ROI, track, recognize, and mark daily attendance."""
         t0 = time.perf_counter()
         self._frame_counter += 1
         frame_num = self._frame_counter
@@ -267,7 +236,7 @@ class AttendanceSystem:
         today = self.scheduler.today_str(now_dt)
         self._sync_calendar_day(today)
 
-        proc_frame = _fit_frame_max_dim(frame, self.config.camera.max_inference_dim)
+        proc_frame = resize_for_inference(frame, self.config.camera.max_inference_dim)
         fh, fw = proc_frame.shape[:2]
 
         t_det0 = time.perf_counter()
@@ -280,16 +249,18 @@ class AttendanceSystem:
         self._window_detected += len(all_dets)
         self._window_in_roi += len(roi_dets)
 
-        # Log [DETECT] only when counts change (avoids identical consecutive frame dumps)
         detect_sig = (len(all_dets), len(roi_dets), len(tracks))
         if detect_sig != self._last_detect_sig:
             self._last_detect_sig = detect_sig
             face_log.info(
-                f"[DETECT] frame=#{frame_num} detected={len(all_dets)} in_roi={len(roi_dets)} "
-                f"active_tracks={len(tracks)} det_ms={det_ms:.1f}"
+                "[DETECT] frame=#%d detected=%d in_roi=%d active_tracks=%d det_ms=%.1f",
+                frame_num,
+                len(all_dets),
+                len(roi_dets),
+                len(tracks),
+                det_ms,
             )
 
-        # Log tracks that entered or exited view
         current_ids = {tr.track_id for tr in tracks}
         for expired_id in sorted(set(self._known_tracks) - current_ids):
             name, started_ts = self._known_tracks.pop(expired_id)
@@ -298,18 +269,24 @@ class AttendanceSystem:
             self._logged_cooldown_tracks.discard(expired_id)
             dur = max(0.0, mono_ts - started_ts)
             face_log.info(
-                f"[TRACK] frame=#{frame_num} track={expired_id} LEFT name={name or 'UNKNOWN'} duration={dur:.1f}s"
+                "[TRACK] frame=#%d track=%d LEFT name=%s duration=%.1fs",
+                frame_num,
+                expired_id,
+                name or "UNKNOWN",
+                dur,
             )
 
         sface_calls = 0
         newly_marked: list[AttendanceMarkResult] = []
-        source_type = "rtsp" if self.config.camera.is_rtsp else "webcam"
 
         for tr in tracks:
             if tr.track_id not in self._known_tracks:
                 self._known_tracks[tr.track_id] = (None, mono_ts)
                 face_log.info(
-                    f"[TRACK] frame=#{frame_num} track={tr.track_id} ENTERED det_score={tr.det_score:.2f}"
+                    "[TRACK] frame=#%d track=%d ENTERED det_score=%.2f",
+                    frame_num,
+                    tr.track_id,
+                    tr.det_score,
                 )
 
             if not tr.matched_current_frame:
@@ -318,16 +295,20 @@ class AttendanceSystem:
             with self._gallery_lock:
                 step = self.controller.evaluate_track(tr, proc_frame, mono_ts)
 
-            # Log quality failure only when the rejection reason changes for this track
             if step.quality is not None and not step.quality.acceptable:
                 self._window_quality_skips += 1
                 prev_reason = self._last_quality_reason.get(tr.track_id)
                 if prev_reason != step.quality.reason:
                     self._last_quality_reason[tr.track_id] = step.quality.reason
                     face_log.info(
-                        f"[QUALITY] frame=#{frame_num} track={tr.track_id} SKIPPED reason=\"{step.quality.reason}\" "
-                        f"size={step.quality.face_size:.0f}px det={tr.det_score:.2f} "
-                        f"sharp={step.quality.sharpness:.1f} bright={step.quality.brightness:.1f}"
+                        '[QUALITY] frame=#%d track=%d SKIPPED reason="%s" size=%.0fpx det=%.2f sharp=%.1f bright=%.1f',
+                        frame_num,
+                        tr.track_id,
+                        step.quality.reason,
+                        step.quality.face_size,
+                        tr.det_score,
+                        step.quality.sharpness,
+                        step.quality.brightness,
                     )
             else:
                 self._last_quality_reason.pop(tr.track_id, None)
@@ -336,7 +317,9 @@ class AttendanceSystem:
                 if tr.track_id not in self._logged_cooldown_tracks:
                     self._logged_cooldown_tracks.add(tr.track_id)
                     face_log.info(
-                        f"[RECOGNIZE] frame=#{frame_num} track={tr.track_id} COOLDOWN (waiting retry/quality_gain)"
+                        "[RECOGNIZE] frame=#%d track=%d COOLDOWN (waiting retry/quality_gain)",
+                        frame_num,
+                        tr.track_id,
                     )
 
             if step.ran_recognition:
@@ -345,36 +328,49 @@ class AttendanceSystem:
                 self._logged_cooldown_tracks.discard(tr.track_id)
                 if step.match is not None:
                     q_val = step.quality.quality_score if step.quality else 0.0
+                    cand_user = self._user_map.get(step.match.best_candidate)
+                    cand_label = cand_user.full_name if cand_user else step.match.best_candidate
                     face_log.info(
-                        f"[RECOGNIZE] frame=#{frame_num} track={tr.track_id} known={step.match.is_known} "
-                        f"name={step.match.name} best_candidate={step.match.best_candidate} "
-                        f"score={step.match.best_score:.3f} state={step.state.value} quality={q_val:.2f}"
+                        "[RECOGNIZE] frame=#%d track=%d known=%s user_id=%s candidate=%s score=%.3f state=%s quality=%.2f",
+                        frame_num,
+                        tr.track_id,
+                        step.match.is_known,
+                        step.match.name,
+                        cand_label,
+                        step.match.best_score,
+                        step.state.value,
+                        q_val,
                     )
 
             if tr.state == TrackState.CONFIRMED and tr.confirmed_gallery_key:
-                _, started_ts = self._known_tracks.get(tr.track_id, (None, mono_ts))
-                self._known_tracks[tr.track_id] = (tr.confirmed_gallery_key, started_ts)
-
-            if (
-                tr.state == TrackState.CONFIRMED
-                and tr.confirmed_gallery_key
-                and not tr.attendance_marked
-            ):
                 with self._gallery_lock:
                     user = self._user_map.get(tr.confirmed_gallery_key)
                 if user is None:
-                    user = self.database.get_user(tr.confirmed_gallery_key)
-                if user is None:
+                    debug_log.debug(
+                        "[ATTENDANCE] Gallery key '%s' missing from user_map on frame=#%d",
+                        tr.confirmed_gallery_key,
+                        frame_num,
+                    )
                     continue
 
-                if user.id in self._marked_today:
+                _, started_ts = self._known_tracks.get(tr.track_id, (None, mono_ts))
+                self._known_tracks[tr.track_id] = (user.full_name, started_ts)
+
+                if tr.attendance_marked:
+                    continue
+
+                if user.user_id in self._marked_today:
                     tr.attendance_marked = True
                     self._window_dup_skips += 1
                     if tr.track_id not in self._logged_already_marked_tracks:
                         self._logged_already_marked_tracks.add(tr.track_id)
                         face_log.info(
-                            f"[ATTENDANCE] ALREADY_MARKED frame=#{frame_num} user_id={user.id} "
-                            f"name={user.fullName} date={today} track={tr.track_id} (skipped duplicate)"
+                            "[ATTENDANCE] ALREADY_MARKED frame=#%d user_id=%s name=%s date=%s track=%d (skipped duplicate)",
+                            frame_num,
+                            user.user_id,
+                            user.full_name,
+                            today,
+                            tr.track_id,
                         )
                     continue
 
@@ -383,35 +379,37 @@ class AttendanceSystem:
                     image_b64 = _encode_face_jpeg_base64(
                         proc_frame,
                         tr.bbox,
-                        thumbnail_path=user.thumbnail_path,
                         jpeg_quality=self.config.api.payload.image_jpeg_quality,
                     )
 
-                res = self.database.mark_daily_attendance(
-                    user_id=user.id,
-                    full_name=user.fullName,
-                    attendance_date=today,
-                    marked_at=now_dt.replace(microsecond=0).isoformat(),
-                    auth_time=now_dt.strftime("%H:%M:%S"),
+                res = self.database.mark_attendance(
+                    user_id=user.user_id,
+                    hub_id=user.hub_id,
+                    full_name=user.full_name,
+                    auth_date=today,
+                    timestamp=now_dt.replace(microsecond=0).isoformat(),
                     camera_id=self.config.camera.camera_id,
                     similarity=tr.confirmed_similarity,
-                    source_type=source_type,
-                    track_id=tr.track_id,
-                    endpoint_url=self.config.api.endpoint_url,
-                    max_attempts=self.config.api.max_attempts,
                     user_email=user.email,
                     user_phone=user.phone,
                     image_base64=image_b64,
                 )
                 tr.attendance_marked = True
-                self._marked_today.add(user.id)
+                self._marked_today.add(user.user_id)
                 if res.created:
                     newly_marked.append(res)
                     api_state = "queued_for_api" if self.config.api.enabled else "saved_local_api_off"
                     face_log.info(
-                        f"[ATTENDANCE] MARKED frame=#{frame_num} user_id={user.id} name={user.fullName} "
-                        f"date={today} time={now_dt.strftime('%H:%M:%S')} camera={self.config.camera.camera_id} "
-                        f"track={tr.track_id} sim={tr.confirmed_similarity:.3f} outbox_id={res.outbox_id} ({api_state})"
+                        "[ATTENDANCE] MARKED frame=#%d auth_log_id=%d user_id=%s name=%s date=%s camera=%s track=%d sim=%.3f (%s)",
+                        frame_num,
+                        res.record.id,
+                        user.user_id,
+                        user.full_name,
+                        today,
+                        self.config.camera.camera_id,
+                        tr.track_id,
+                        tr.confirmed_similarity,
+                        api_state,
                     )
                     if self.config.api.enabled:
                         self.outbox.notify()
@@ -419,13 +417,27 @@ class AttendanceSystem:
                     self._logged_already_marked_tracks.add(tr.track_id)
                     self._window_dup_skips += 1
                     face_log.info(
-                        f"[ATTENDANCE] ALREADY_MARKED frame=#{frame_num} user_id={user.id} "
-                        f"name={user.fullName} date={today} track={tr.track_id} (db_dedup)"
+                        "[ATTENDANCE] ALREADY_MARKED frame=#%d user_id=%s name=%s date=%s track=%d (db_dedup)",
+                        frame_num,
+                        user.user_id,
+                        user.full_name,
+                        today,
+                        tr.track_id,
                     )
 
         total_ms = (time.perf_counter() - t0) * 1000.0
+        debug_log.debug(
+            "[FRAME] #%d det=%d roi=%d tracks=%d sface=%d det_ms=%.1f total_ms=%.1f",
+            frame_num,
+            len(all_dets),
+            len(roi_dets),
+            len(tracks),
+            sface_calls,
+            det_ms,
+            total_ms,
+        )
         return FrameOutcome(
-            attendance_date=today,
+            auth_date=today,
             detections_total=len(all_dets),
             detections_in_roi=len(roi_dets),
             active_tracks=len(tracks),
@@ -547,8 +559,8 @@ class AttendanceSystem:
                     try:
                         self.process_frame(pkt.frame, now_mono=pkt.captured_mono)
                     except Exception as exc:
-                        app_log.exception(f"[APP] Frame processing error: {exc}")
-                        face_log.exception(f"[ERROR] frame=#{self._frame_counter} error={exc}")
+                        app_log.exception("[APP] Frame processing error: %s", exc)
+                        face_log.exception("[ERROR] frame=#%d error=%s", self._frame_counter, exc)
 
                 next_tick += sample_interval
                 now_after = time.monotonic()

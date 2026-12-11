@@ -1,5 +1,4 @@
 # Automated Face Recognition Attendance Configuration
-# All settings are read strictly from this file (no environment variables).
 
 paths:
   data_dir: "./data"                                      # Directory for SQLite DB, .npy embeddings, and thumbnails
@@ -7,14 +6,17 @@ paths:
   sface_model: "./models/face_recognition_sface_2021dec.onnx" # SFace ONNX face recognizer model path
 
 camera:
-  camera_id: "cam-01"           # Identifier stored in attendance records & API payload
-  rtsp_url: ""                  # RTSP stream URL; leave empty "" to fall back to webcam_index
+  camera_id: "cam-01"           # Identifier stored in auth_logs & API payload
+  rtsp_url: ""                  # RTSP stream URL; leave empty "" to use webcam_index
   webcam_index: 0               # Local USB/built-in camera index (0, 1, ...) when rtsp_url is empty
-  processing_fps: 1.0           # Frames analyzed per second; optimal: 1.0 - 2.0 on CPU
+  processing_fps: 2.0           # Frames analyzed per second; optimal: 1.0 - 2.0 on CPU
   transport: "tcp"              # RTSP transport protocol: "tcp" (reliable) or "udp" (lower latency)
   reconnect_delay: 3.0          # Initial reconnect wait (seconds) on camera drop; optimal: 2.0 - 5.0
+  reconnect_max_delay: 30.0     # Max exponential reconnect wait (seconds); optimal: 15.0 - 60.0
   read_timeout_seconds: 5.0     # Max seconds without a frame before forcing reconnect; optimal: 5.0 - 10.0
-  max_inference_dim: 1280       # Max width/height before detection resize; 960 (fast) - 1280 (better distant faces)
+  max_read_failures: 5          # Consecutive grab/read failures before reconnect; optimal: 3 - 8
+  max_frame_age_seconds: 2.5    # Discard buffered frames older than this (seconds); optimal: 1.5 - 3.0
+  max_inference_dim: 1280       # Max width/height before detection resize; 960 (fast) - 1280 (distant faces)
   use_grab_skip: true           # Drain RTSP buffer via grab() and decode only at sample rate (saves CPU)
 
 roi:
@@ -30,12 +32,15 @@ roi:
 detection:
   conf_threshold: 0.76          # YuNet minimum face confidence; optimal: 0.75 - 0.82 (blocks non-face noise)
   nms_threshold: 0.30           # Non-max suppression IoU overlap threshold; optimal: 0.25 - 0.35
+  top_k: 5000                   # Max candidate detections before NMS; optimal: 1000 - 5000
   input_scale: 1.0              # Pre-detection downscale factor (0.5 - 1.0); 1.0 preserves small faces
 
 tracking:
   max_missed_frames: 5          # Frames to keep track alive during brief occlusion; optimal: 3 - 5 at 1 FPS
   iou_threshold: 0.12           # Min predicted-box IoU to associate track; optimal: 0.10 - 0.25
   max_centroid_distance: 2.5    # Max centroid shift (in box-diagonals) at 1 FPS; optimal: 1.8 - 2.8
+  iou_weight: 0.45              # IoU weight in track assignment cost (iou_weight + distance_weight = 1.0)
+  distance_weight: 0.55         # Centroid-distance weight in track assignment cost
   velocity_damping: 0.6         # Damping factor (0.0 - 1.0) on predicted motion; optimal: 0.5 - 0.8
 
 recognition:
@@ -44,11 +49,13 @@ recognition:
   similarity_threshold: 0.38    # Min cosine similarity to accept match; optimal: 0.36 - 0.42
   strong_threshold: 0.46        # High-confidence score for instant 1-frame lock; optimal: 0.45 - 0.52
   margin_threshold: 0.03        # Min score gap between top-1 and top-2 users; optimal: 0.02 - 0.05
+  top_k_embeddings: 3           # Number of top gallery samples blended per user; optimal: 2 - 5
   confirm_hits: 2               # Borderline hits needed inside confirm_window; optimal: 2 - 3
   confirm_window: 5             # Sliding window of attempts for borderline confirmation; optimal: 4 - 6
   unknown_confirm_attempts: 2   # Attempts before unknown enters cooldown; optimal: 1 - 2
   unknown_retry_cooldown: 5.0   # Seconds before retrying an unknown track; optimal: 4.0 - 10.0
-  quality_improvement_margin: 0.15  # Quality gain (0.0 - 1.0) that triggers early retry; optimal: 0.12 - 0.20
+  quality_improvement_margin: 0.15  # Quality gain (0.0 - 1.0) triggering early retry; optimal: 0.12 - 0.20
+  reverify_interval_seconds: 0.0    # Seconds before re-verifying confirmed track (0.0 = cache for full track)
 
 quality:
   min_face_size: 28             # Min bbox side (px) for recognition; 28-35 (high wall) / 44-55 (eye-level)
@@ -60,14 +67,14 @@ quality:
 
 schedule:
   enabled: true                 # true = run attendance only during operating_days & hours; false = 24/7
-  timezone: "Asia/Kolkata"      # IANA timezone name for schedule & attendance dates
-  operating_days: ["mon", "tue", "wed", "thu", "fri", "sat"]  # Active weekdays (mon..sun)
-  start_time: "10:00"           # Window start (HH:MM, 24h) in configured timezone
+  timezone: "Asia/Kolkata"      # IANA timezone name for schedule & auth_date
+  operating_days: ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]  # Active weekdays (mon..sun)
+  start_time: "20:00"           # Window start (HH:MM, 24h) in configured timezone
   end_time: "21:59"             # Window end (HH:MM, 24h); supports overnight if start > end
   outside_hours_poll_seconds: 15.0  # Sleep interval (s) while paused outside hours; optimal: 10 - 30
 
 api:
-  enabled: true                 # true = deliver outbox events asynchronously; false = queue locally only
+  enabled: true                 # true = deliver pending auth_logs asynchronously; false = store locally only
   endpoint_url: ""              # Target HTTP(S) endpoint URL for attendance POST requests
   method: "POST"                # HTTP method (POST / PUT)
   timeout_seconds: 5.0          # HTTP request timeout (seconds); optimal: 3.0 - 10.0
@@ -76,10 +83,11 @@ api:
     client-secret: ""           # Platform client secret header
   bearer_token: ""              # Optional Bearer token (leave "" if using custom headers above)
   idempotency_header: "Idempotency-Key"  # Header name for att-<user_id>-<date> (set "" to omit)
-  poll_interval_seconds: 2.0    # Outbox worker poll interval (s); optimal: 1.0 - 5.0
+  poll_interval_seconds: 2.0    # Delivery worker poll interval (s); optimal: 1.0 - 5.0
   base_backoff_seconds: 2.0     # Initial retry delay (s) on 5xx/network failure; optimal: 1.0 - 5.0
   max_backoff_seconds: 120.0    # Max exponential backoff cap (seconds); optimal: 60 - 300
   max_attempts: 10              # Max retries before moving to dead_letter (0 = retry forever)
+  batch_size: 10                # Max pending auth_logs rows claimed per delivery batch
   payload:
     timestamp_format: "utc"     # "utc" -> 2026-12-07T03:45:00Z | "local" -> local timezone ISO
     include_image: true         # true = attach JPEG base64 face crop; false = omit image field
@@ -98,13 +106,15 @@ server:
   enabled: true                 # true = run 24/7 FastAPI enrollment API; false = disable server completely
   host: "0.0.0.0"               # Bind host ("127.0.0.1" local only, "0.0.0.0" all interfaces)
   port: 8000                    # HTTP listening port
-  allowed_origins:              # 1 or more allowed origins/domains permitted to call /enroll/video
-    - "https://staging-api.rastaa.ai"
+  allowed_origins:              # 1 or more allowed origins/domains (supports wildcards like "https://*.rastaa.ai")
+    - "https://sidsfarm.rastaa.ai"
+    - "https://staging.rastaa.ai"
+    - "https://*.rastaa.ai"
   require_origin: false         # true = reject /enroll/video calls missing Origin/Referer; false = allow server curl
   enrollment:
-    target_fps: 4.0             # Video sampling rate (FPS); optimal: 3.0 - 5.0 for ~30s upload videos
-    max_samples: 15             # Max diverse embeddings saved per user; optimal: 10 - 15
-    min_samples: 3              # Min valid samples required to succeed; optimal: 3 - 5
+    target_fps: 15.0             # Video sampling rate (FPS); optimal: 3.0 - 5.0 for ~30s upload videos
+    max_samples: 20             # Max diverse embeddings saved per user; optimal: 10 - 15
+    min_samples: 5              # Min valid samples required to succeed; optimal: 3 - 5
     diversity_cos_threshold: 0.95  # Max cosine similarity between stored samples; optimal: 0.93 - 0.96
     min_face_size: 48           # Min face bbox side (px) during video enrollment; optimal: 44 - 64
     min_det_score: 0.78         # Min YuNet score for enrollment frames; optimal: 0.78 - 0.85

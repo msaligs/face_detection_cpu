@@ -1,23 +1,30 @@
 # Automated CPU-Only RTSP / Webcam Face Attendance System
 
-A clean, modular, CPU-only face attendance and video enrollment service built with **OpenCV YuNet + SFace (ONNX)**, **lightweight centroid + IoU tracking**, **SQLite daily deduplication**, **asynchronous API outbox**, and **FastAPI** enrollment endpoints.
+A clean, modular, CPU-only face attendance and video enrollment service built with **OpenCV YuNet + SFace (ONNX)**, **lightweight centroid + IoU tracking**, **2-table SQLite storage (`users`, `auth_logs`)**, **asynchronous API delivery**, and **FastAPI** enrollment endpoints.
 
-All settings are read strictly from [config.yaml](config.yaml) (no environment variables or CLI flags).
+All settings are read strictly from [config.yaml](config.yaml) with validation (no environment variables, CLI flags, or hidden Python fallbacks).
 
 ---
 
 ## How It Works
 
-1. **Always-On Enrollment API (`server.enabled: true`)**:
-   - Exposes `GET /health` and `POST /enroll/video` 24/7, restricted to 1 or more configured domains in `server.allowed_origins`.
-   - Extracts diverse embeddings from platform-uploaded enrollment videos (no liveness checks), stores them in `users` + `.npy`, and reloads the live attendance gallery automatically.
-2. **Scheduled RTSP / Webcam Attendance (`schedule`)**:
-   - Reads `camera.rtsp_url` (or falls back to `camera.webcam_index` if empty) only during configured operating hours/days (`Asia/Kolkata` by default).
-   - Samples at `camera.processing_fps` (`1.0` FPS default), detects faces via CPU YuNet, filters by `roi`, and tracks 1–5 people via centroid + IoU tracking.
-   - Runs SFace only on new or uncertain tracks (after face quality checks), caches confirmed identities per track, and puts unknown visitors into cooldown (**never** auto-enrolls from RTSP).
-   - Records attendance **once per calendar day** per enrolled user (`UNIQUE(user_id, attendance_date)` in SQLite).
-3. **Asynchronous API Outbox (`api`)**:
-   - Queues every marked attendance event in SQLite `attendance_outbox` and delivers it asynchronously with custom headers, timeouts, and exponential backoff retries.
+1. **Single Shared Initialization ([app.py](app.py))**:
+   - Loads `config.yaml` once, initializes **one** `FaceDatabase`, **one** thread-safe `YuNetDetector`, and **one** thread-safe recognizer (`SFaceRecognizer` / configurable architecture), then shares them between attendance and FastAPI enrollment.
+2. **Always-On Enrollment API (`server.enabled: true`)**:
+   - Exposes `GET /health` and `POST /enroll/video` 24/7, restricted to domains/origins in `server.allowed_origins` (supports exact origins, bare domains, and wildcards like `https://*.rastaa.ai`).
+   - Accepts `userId`, `hubId`, `fullName`, `email`, `phone`, optional `mode` (`create` | `replace` | `append`), optional `status`, and `video` file. Rejects existing `userId` with `USER_ID_TAKEN` when `mode=create`.
+3. **Scheduled RTSP / Webcam Attendance (`schedule`)**:
+   - Connects to `camera.rtsp_url` (or `camera.webcam_index` when `rtsp_url` is `""`) during configured operating hours/days (`Asia/Kolkata` by default).
+   - Samples at `camera.processing_fps`, detects via YuNet, filters by `roi`, tracks 1–5 people via centroid + IoU, runs recognition only on new/uncertain tracks, and records attendance **once per calendar day** in `auth_logs`.
+4. **Asynchronous API Delivery (`api`)**:
+   - Background worker polls pending `'authenticated'` rows in `auth_logs` and delivers payloads with custom headers, timeouts, `Idempotency-Key`, and exponential backoff retries.
+
+---
+
+## Database Schema (2 Tables)
+
+- **`users`**: `id`, `user_id` (unique external ID from API), `hub_id`, `full_name`, `email`, `phone`, `status`, `sample_count`, `avg_quality`, `embedding_path`, `thumbnail_path`, `created_at`, `updated_at`
+- **`auth_logs`**: `id`, `user_id`, `hub_id`, `full_name`, `status` (`authenticated` | `failed`), `similarity`, `timestamp`, `auth_date`, `camera_id`, `remarks`, plus API delivery state (`api_status`, `api_payload`, `attempt_count`, `next_retry_at`, `last_error`, `last_http_status`, `delivered_at`, `updated_at`), with a unique partial index on `(user_id, auth_date) WHERE status = 'authenticated'`.
 
 ---
 
@@ -25,34 +32,36 @@ All settings are read strictly from [config.yaml](config.yaml) (no environment v
 
 ```text
 face_detection_cpu/
-├── app.py                              # Entry point (python app.py)
-├── config.yaml                         # Active YAML configuration
+├── app.py                              # Single entrypoint (python app.py)
+├── config.yaml                         # Active YAML configuration (strictly validated)
 ├── config.example.yaml                 # Reference configuration template
 ├── requirements.txt                    # Python dependencies (CPU-only)
 ├── models/
 │   ├── face_detection_yunet_2023mar.onnx
 │   └── face_recognition_sface_2021dec.onnx
-├── data/                               # SQLite DB, .npy embeddings, .jpg thumbnails
+├── data/                               # face_db.sqlite, embeddings/, thumbnails/
 ├── logs/
-│   ├── event_pp.log                    # App lifecycle, schedule, camera, enroll & API logs
-│   └── face_recognition.log            # Event-driven detection, quality, recognition & attendance logs
+│   ├── event_pp.log                    # App lifecycle, schedule, camera, enroll & API status
+│   ├── face_recognition.log            # Detection, track, quality, recognition & attendance events
+│   ├── debug.log                       # Verbose debug diagnostics (frame timings, HTTP metadata)
+│   └── error.log                       # Errors and exceptions across all modules
 ├── src/
-│   ├── config.py                       # YAML-only dataclass configuration loader
-│   ├── logger.py                       # Rotating dual-file logger (10 MB x 10 backups)
+│   ├── config.py                       # Strict YAML-only config loader
+│   ├── logger.py                       # Rotating 4-stream logger (info, face, debug, error)
 │   ├── scheduler.py                    # Operating hours & days evaluator (Asia/Kolkata)
 │   ├── camera.py                       # Threaded RTSP/webcam reader with 1-slot buffer
-│   ├── detector.py                     # CPU YuNet face detector
+│   ├── detector.py                     # Thread-safe CPU YuNet detector & resize helper
 │   ├── roi.py                          # Region-of-Interest detection filter
-│   ├── quality.py                      # Face quality checks for live attendance
-│   ├── recognizer.py                   # Pluggable recognizer (sface, onnx) & GalleryMatcher
+│   ├── quality.py                      # Unified face quality assessment (live & video enroll)
+│   ├── recognizer.py                   # Thread-safe pluggable recognizer & GalleryMatcher
 │   ├── tracker.py                      # Centroid + IoU tracker & recognition state machine
-│   ├── database.py                     # SQLite users, auth_logs, attendance_records, outbox
-│   ├── api_outbox.py                   # Async HTTP outbox worker with retries & backoff
-│   ├── attendance.py                   # Main AttendanceSystem loop (runs in scheduled hours)
-│   ├── enroller.py                     # Modular video enroller for POST /enroll/video
-│   └── web_api.py                      # Modular FastAPI server (GET /health, POST /enroll/video)
+│   ├── database.py                     # SQLite users + auth_logs manager and .npy storage
+│   ├── api_outbox.py                   # Async HTTP delivery worker reading auth_logs
+│   ├── attendance.py                   # AttendanceSystem loop
+│   ├── enroller.py                     # VideoEnroller for POST /enroll/video
+│   └── web_api.py                      # FastAPI server (GET /health, POST /enroll/video)
 ├── tests/                              # Unit & integration test suite
-└── benchmarks/                         # Standalone removable CPU/memory/threading benchmark
+└── benchmarks/                         # Standalone CPU/memory/threading benchmark
 ```
 
 ---
@@ -65,23 +74,6 @@ python app.py
 ```
 
 Stop gracefully with `Ctrl+C` (or `SIGTERM`).
-
-### Key Configuration (`config.yaml`)
-
-- `camera`: `rtsp_url` (empty → `webcam_index`), `processing_fps`, `max_inference_dim`.
-- `schedule`: `enabled`, `timezone` (`Asia/Kolkata`), `operating_days`, `start_time`, `end_time`.
-- `api`: `enabled`, `endpoint_url`, `headers`, `payload` (`timestamp_format`, `include_image`, `fields`).
-- `server`:
-  - `enabled`: `true` to expose `GET /health` and `POST /enroll/video` 24/7; `false` to disable FastAPI completely.
-  - `allowed_origins`: list of 1 or more allowed domains/origins (e.g. `["https://staging-api.rastaa.ai"]`).
-  - `require_origin`: set `true` to reject requests missing an `Origin`/`Referer` header.
-
----
-
-## Logging
-
-- **`logs/event_pp.log`**: `[SCRIPT START]`, `[SCRIPT STOP]`, `[WORKING HOURS START]`, `[WORKING HOURS END]` + **Business Hours Summary**, `[APP]`, `[CAMERA]`, `[ENROLL]`, `[SERVER]`, `[API]`.
-- **`logs/face_recognition.log`**: Event-driven `[DETECT]`, `[TRACK]`, `[QUALITY]`, `[RECOGNIZE]`, `[ATTENDANCE]` (no consecutive duplicate frame spam).
 
 ---
 

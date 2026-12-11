@@ -1,14 +1,15 @@
-"""Modular FastAPI endpoints (GET /health and POST /enroll/video) with domain restriction."""
+"""FastAPI endpoints (GET /health and POST /enroll/video) with CORS and domain enforcement."""
 
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
 import inspect
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import threading
-from typing import Any, Literal
+from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
@@ -17,17 +18,22 @@ from fastapi.responses import JSONResponse
 
 from src.attendance import AttendanceSystem
 from src.config import AppConfig
-from src.database import FaceDatabase
-from src.enroller import VideoEnroller, VideoEnrollmentResult
+from src.database import FaceDatabase, format_api_user_id
+from src.enroller import VideoEnroller
 from src.logger import logger
 
 
 app_log = logger["info"]
+debug_log = logger["debug"]
+error_log = logger["error"]
+
+
+class EmptyUploadError(ValueError):
+    """Raised when an uploaded video file contains 0 bytes."""
 
 
 def _normalize_origin(raw: str) -> str:
-    val = (raw or "").strip().rstrip("/")
-    return val.lower()
+    return (raw or "").strip().rstrip("/").lower()
 
 
 def _extract_request_origin(request: Request) -> str | None:
@@ -42,21 +48,41 @@ def _extract_request_origin(request: Request) -> str | None:
     return None
 
 
+def _origin_entry_to_regex(allowed: str) -> str | None:
+    """Convert an allowed origin, wildcard (https://*.rastaa.ai), or bare domain into a regex."""
+    a_norm = _normalize_origin(allowed)
+    if not a_norm or a_norm == "*":
+        return None
+    if "://" in a_norm:
+        scheme, rest = a_norm.split("://", 1)
+        if rest.startswith("*."):
+            return rf"{re.escape(scheme)}://(?:[a-z0-9-]+\.)+{re.escape(rest[2:])}"
+        return re.escape(a_norm)
+    if a_norm.startswith("*."):
+        domain = a_norm[2:]
+        port_suffix = "" if ":" in domain else r"(?::\d+)?"
+        return rf"https?://(?:[a-z0-9-]+\.)+{re.escape(domain)}{port_suffix}"
+    port_suffix = "" if ":" in a_norm else r"(?::\d+)?"
+    return rf"https?://{re.escape(a_norm)}{port_suffix}"
+
+
+def _build_origin_regex(allowed_origins: list[str]) -> str | None:
+    if "*" in allowed_origins:
+        return None
+    patterns = [p for item in allowed_origins if (p := _origin_entry_to_regex(item))]
+    if not patterns:
+        return None
+    return rf"^(?:{'|'.join(patterns)})$"
+
+
 def _is_origin_allowed(request_origin: str, allowed_origins: list[str]) -> bool:
     if "*" in allowed_origins:
         return True
     req_norm = _normalize_origin(request_origin)
-    req_host = (urlparse(req_norm).hostname or "").lower()
-    for allowed in allowed_origins:
-        a_norm = _normalize_origin(allowed)
-        if not a_norm:
-            continue
-        if req_norm == a_norm:
-            return True
-        # Also allow matching by bare domain name (e.g. "staging-api.rastaa.ai")
-        if "://" not in a_norm and req_host and req_host == a_norm:
-            return True
-    return False
+    if not req_norm:
+        return False
+    regex = _build_origin_regex(allowed_origins)
+    return bool(regex and re.fullmatch(regex, req_norm))
 
 
 async def _save_upload_to_temp(upload: UploadFile) -> Path:
@@ -68,7 +94,7 @@ async def _save_upload_to_temp(upload: UploadFile) -> Path:
             shutil.copyfileobj(upload.file, tmp)
         if tmp_path.stat().st_size == 0:
             tmp_path.unlink(missing_ok=True)
-            raise ValueError("Uploaded video file is empty.")
+            raise EmptyUploadError("The uploaded video was empty.")
         return tmp_path
     except Exception:
         tmp_path.unlink(missing_ok=True)
@@ -77,38 +103,21 @@ async def _save_upload_to_temp(upload: UploadFile) -> Path:
         await upload.close()
 
 
-def _serialize_enrollment(res: VideoEnrollmentResult) -> dict[str, Any]:
-    rec = res.record
-    return {
-        "success": res.success,
-        "status": res.status,
-        "code": res.code,
-        "message": res.message,
-        "userId": rec.id if rec else None,
-        "user_id": rec.id if rec else None,
-        "fullName": rec.fullName if rec else None,
-        "email": rec.email if rec else None,
-        "phone": rec.phone if rec else None,
-        "sample_count": res.stored_samples,
-        "collected_samples": res.collected_samples,
-        "frames_inspected": res.frames_inspected,
-        "avg_quality": round(res.avg_quality, 3),
-        "elapsed_seconds": round(res.elapsed_seconds, 3),
-    }
+def _error_response(status_code: int, code: str, message: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={"success": False, "code": code, "message": message},
+    )
 
 
 def create_app(
-    config: AppConfig | None = None,
-    database: FaceDatabase | None = None,
+    config: AppConfig,
+    database: FaceDatabase,
+    enroller: VideoEnroller,
     attendance_system: AttendanceSystem | None = None,
-    enroller: VideoEnroller | None = None,
     start_attendance: bool = False,
 ) -> FastAPI:
-    """Create FastAPI app with GET /health and POST /enroll/video."""
-    cfg = config or (attendance_system.config if attendance_system else AppConfig.from_yaml("config.yaml"))
-    db = database or (attendance_system.database if attendance_system else FaceDatabase(cfg))
-    video_enroller = enroller or VideoEnroller(config=cfg, database=db)
-
+    """Create FastAPI app with GET /health and POST /enroll/video using shared dependencies."""
     att_thread: threading.Thread | None = None
 
     @asynccontextmanager
@@ -121,10 +130,12 @@ def create_app(
                 daemon=True,
             )
             att_thread.start()
-            app_log.info(
-                f"[SERVER] Enrollment API active 24/7 | host={cfg.server.host} port={cfg.server.port} "
-                f"allowed_origins={cfg.server.allowed_origins}"
-            )
+        app_log.info(
+            "[SERVER] Enrollment API started | host=%s port=%s allowed_origins=%s",
+            config.server.host,
+            config.server.port,
+            config.server.allowed_origins,
+        )
         try:
             yield
         finally:
@@ -142,16 +153,22 @@ def create_app(
 
     allowed_origins = [
         ("*" if o.strip() == "*" else o.strip().rstrip("/"))
-        for o in cfg.server.allowed_origins
+        for o in config.server.allowed_origins
         if o and o.strip()
-    ] or ["*"]
+    ]
+    if not allowed_origins:
+        raise ValueError("server.allowed_origins in config.yaml cannot be empty.")
 
+    exact_origins = [o for o in allowed_origins if o == "*" or ("://" in o and "*." not in o)]
+    origin_regex = _build_origin_regex(allowed_origins)
     cors_kwargs: dict[str, Any] = {
-        "allow_origins": allowed_origins,
+        "allow_origins": exact_origins,
         "allow_credentials": ("*" not in allowed_origins),
         "allow_methods": ["GET", "POST", "OPTIONS"],
         "allow_headers": ["*"],
     }
+    if origin_regex:
+        cors_kwargs["allow_origin_regex"] = origin_regex
     if "allow_private_network" in inspect.signature(CORSMiddleware.__init__).parameters:
         cors_kwargs["allow_private_network"] = True
     app.add_middleware(CORSMiddleware, **cors_kwargs)
@@ -161,28 +178,15 @@ def create_app(
         if request.url.path != "/health" and request.method != "OPTIONS" and "*" not in allowed_origins:
             req_origin = _extract_request_origin(request)
             if req_origin is not None and not _is_origin_allowed(req_origin, allowed_origins):
-                app_log.warning(
-                    f"[SERVER] Blocked request from disallowed origin={req_origin} path={request.url.path}"
+                error_log.error(
+                    "[SERVER] Blocked disallowed origin=%s path=%s", req_origin, request.url.path
                 )
-                return JSONResponse(
-                    status_code=403,
-                    content={
-                        "success": False,
-                        "status": "forbidden",
-                        "code": "ORIGIN_NOT_ALLOWED",
-                        "message": f"Origin '{req_origin}' is not allowed.",
-                    },
+                return _error_response(
+                    403, "ORIGIN_NOT_ALLOWED", f"Origin '{req_origin}' is not allowed."
                 )
-            if req_origin is None and cfg.server.require_origin:
-                return JSONResponse(
-                    status_code=403,
-                    content={
-                        "success": False,
-                        "status": "forbidden",
-                        "code": "ORIGIN_REQUIRED",
-                        "message": "Origin header is required.",
-                    },
-                )
+            if req_origin is None and config.server.require_origin:
+                error_log.error("[SERVER] Missing Origin header on path=%s", request.url.path)
+                return _error_response(403, "ORIGIN_REQUIRED", "Origin header is required.")
 
         response = await call_next(request)
         if request.headers.get("access-control-request-private-network") == "true":
@@ -191,94 +195,118 @@ def create_app(
 
     @app.get("/health")
     def health() -> dict[str, Any]:
+        debug_log.debug("[API HEALTH] Health check requested")
         return {
             "success": True,
             "status": "ok",
             "service": "face-attendance-cpu",
-            "enrolled_users": db.count_users(),
+            "enrolled_users": database.count_users(),
             "attendance_running": bool(attendance_system and attendance_system.is_running),
             "camera_connected": bool(attendance_system and attendance_system.reader.is_connected),
         }
 
     @app.post("/enroll/video")
     async def enroll_video(
+        userId: str | None = Form(None),
+        hubId: str | None = Form(None),
         fullName: str | None = Form(None),
-        name: str | None = Form(None),
-        userId: int | None = Form(None),
-        user_id: int | None = Form(None),
-        email: str = Form(""),
-        phone: str = Form(""),
+        email: str | None = Form(None),
+        phone: str | None = Form(None),
+        mode: str = Form("create"),
         status: bool = Form(True),
-        faceStatus: bool = Form(True),
-        mode: Literal["replace", "append"] = Form("replace"),
         video: UploadFile | None = File(None),
-        video_path: str | None = Form(None),
     ) -> JSONResponse:
-        clean_name = " ".join(((fullName or name or "").strip()).split())
-        if not clean_name:
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "success": False,
-                    "status": "invalid_input",
-                    "code": "INVALID_NAME",
-                    "message": "fullName cannot be empty.",
-                },
+        clean_user_id = (userId or "").strip()
+        clean_hub_id = (hubId or "").strip()
+        clean_name = " ".join((fullName or "").strip().split())
+        clean_email = (email or "").strip()
+        clean_phone = (phone or "").strip()
+        clean_mode = (mode or "create").strip().lower()
+
+        debug_log.debug(
+            "[API ENROLL] userId=%s hubId=%s fullName=%s email=%s phone=%s mode=%s status=%s has_video=%s",
+            clean_user_id,
+            clean_hub_id,
+            clean_name,
+            clean_email,
+            clean_phone,
+            clean_mode,
+            status,
+            video is not None,
+        )
+
+        if video is None:
+            return _error_response(400, "MISSING_VIDEO", "No video was sent.")
+
+        missing_fields = [
+            field_name
+            for field_name, val in (
+                ("userId", clean_user_id),
+                ("hubId", clean_hub_id),
+                ("fullName", clean_name),
+                ("email", clean_email),
+                ("phone", clean_phone),
+            )
+            if not val
+        ]
+        if missing_fields:
+            await video.close()
+            return _error_response(
+                400,
+                "INVALID_INPUT",
+                f"Missing required field(s): {', '.join(missing_fields)}.",
             )
 
-        if video is None and not video_path:
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "success": False,
-                    "status": "invalid_input",
-                    "code": "MISSING_VIDEO",
-                    "message": "Provide either a 'video' upload or 'video_path'.",
-                },
+        if clean_mode not in ("create", "replace"):
+            await video.close()
+            return _error_response(
+                400,
+                "INVALID_INPUT",
+                f"Unsupported mode '{mode}'. Use 'create' or 'replace'.",
             )
 
-        resolved_user_id = userId if userId is not None else user_id
         tmp_path: Path | None = None
         try:
-            if video is not None:
-                tmp_path = await _save_upload_to_temp(video)
-                target_path: str | Path = tmp_path
-            else:
-                target_path = str(video_path)
-
-            res = video_enroller.enroll_from_video(
-                video_path=target_path,
+            tmp_path = await _save_upload_to_temp(video)
+            res = enroller.enroll_from_video(
+                video_path=tmp_path,
+                user_id=clean_user_id,
+                hub_id=clean_hub_id,
                 full_name=clean_name,
-                user_id=resolved_user_id,
-                email=email,
-                phone=phone,
+                email=clean_email,
+                phone=clean_phone,
                 status=status,
-                face_status=faceStatus,
-                mode=mode,
+                mode=clean_mode,
             )
-        except ValueError as exc:
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "success": False,
-                    "status": "invalid_input",
-                    "code": "EMPTY_UPLOAD",
-                    "message": str(exc),
-                },
-            )
+        except EmptyUploadError:
+            error_log.error("[API ENROLL] Empty upload for userId=%s", clean_user_id)
+            return _error_response(400, "EMPTY_UPLOAD", "The uploaded video was empty.")
         finally:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
 
-        if res.success and attendance_system is not None:
+        if not res.success or res.record is None:
+            status_map = {
+                "USER_ID_TAKEN": 409,
+                "INVALID_VIDEO": 422,
+                "INSUFFICIENT_SAMPLES": 422,
+            }
+            return _error_response(status_map.get(res.code, 400), res.code, res.message)
+
+        if attendance_system is not None:
             attendance_system.reload_gallery()
 
-        http_code = 200
-        if res.code == "VIDEO_NOT_FOUND":
-            http_code = 404
-        elif res.code == "INVALID_VIDEO":
-            http_code = 422
-
-        return JSONResponse(status_code=http_code, content=_serialize_enrollment(res))
+        rec = res.record
+        return JSONResponse(
+            status_code=200,
+            content={
+                "success": True,
+                "identity_id": rec.id,
+                "userId": format_api_user_id(rec.user_id),
+                "fullName": rec.full_name,
+                "email": rec.email,
+                "sample_count": rec.sample_count,
+            },
+        )
 
     return app
